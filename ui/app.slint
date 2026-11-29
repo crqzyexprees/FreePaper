@@ -96,6 +96,12 @@ export global Theme {
 }
 
 // Shared motion so everything moves the same way.
+export struct CustomRow {
+    name: string,
+    url: string,
+    kind: string,
+}
+
 export struct CollectionRow {
     id: int,
     name: string,
@@ -795,6 +801,16 @@ export component AppWindow inherits Window {
     in property <bool> pack-can-undo;
     callback pack-kind-changed();
     callback pack-undo();
+    // Your own sources (Settings → Advanced)
+    in property <[CustomRow]> custom-sources;
+    in-out property <string> custom-name;
+    in-out property <string> custom-website;
+    in-out property <string> custom-api;
+    in-out property <string> custom-key;
+    in-out property <string> custom-status;
+    in-out property <bool> custom-busy;
+    callback custom-add();
+    callback custom-remove(int);
     callback collection-create(string);
     callback collection-rename(int, string);
     callback collection-delete(int);
@@ -1285,6 +1301,9 @@ export component AppWindow inherits Window {
                         height: 100%;
                         source: root.preview-thumb;
                         image-fit: contain;
+                        // gone once the full image is up: the two can differ in shape
+                        opacity: root.preview-loading || root.preview-image.width == 0 ? 1 : 0;
+                        animate opacity { delay: Motion.slow; duration: Motion.normal; }
                     }
                     Image {
                         width: 100%;
@@ -1682,6 +1701,85 @@ export component AppWindow inherits Window {
                             }
                         }
 
+
+                        Rectangle { height: 4px; }
+                        DashedRule { }
+                        SectionTitle { text: "Your own sources"; }
+                        Note {
+                            text: "Add any site yourself. Website: the address of a page that shows wallpapers — FreePaper reads the pictures, GIFs and videos on it. API: an address that answers programs directly, if the site offers one. Fill in either, or both.";
+                        }
+                        for s[i] in root.custom-sources: Card {
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: s.name + "  ·  " + s.kind;
+                                        color: Theme.text;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: s.url;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    PaperButton {
+                                        text: "Remove";
+                                        clicked => { root.custom-remove(i); }
+                                    }
+                                }
+                            }
+                        }
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+                                LineEdit {
+                                    placeholder-text: "Name (optional)";
+                                    text <=> root.custom-name;
+                                }
+                                LineEdit {
+                                    placeholder-text: "Website address — https://example.com/wallpapers?page={page}";
+                                    text <=> root.custom-website;
+                                }
+                                LineEdit {
+                                    placeholder-text: "API address — https://api.example.com/search?q={query}&page={page}";
+                                    text <=> root.custom-api;
+                                }
+                                LineEdit {
+                                    input-type: password;
+                                    placeholder-text: "API key (only if the API needs one)";
+                                    text <=> root.custom-key;
+                                }
+                                Note {
+                                    text: "Optional placeholders: {query} is replaced by your search words, {page} by 1, 2, 3… as you scroll, {key} by the API key. A key with no {key} in the address is sent as the Authorization header. Websites that ask programs not to read them (robots.txt) or that only let browsers in can't be added.";
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        text: root.custom-status;
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    PaperButton {
+                                        text: root.custom-busy ? "Trying…" : "Try & add";
+                                        primary: true;
+                                        enabled: !root.custom-busy && (root.custom-website != "" || root.custom-api != "");
+                                        clicked => { root.custom-add(); }
+                                    }
+                                }
+                            }
+                        }
 
                         Rectangle { height: 4px; }
                         DashedRule { }

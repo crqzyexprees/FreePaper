@@ -15,6 +15,7 @@
 
 mod autochange;
 mod config;
+mod custom_view;
 mod imaging;
 mod model;
 mod net;
@@ -616,6 +617,10 @@ impl App {
             drop(guard);
             return self.packs_reload();
         }
+        if view == 2 {
+            // pick up files put into the folder from outside; re-shows if any are new
+            self.adopt_downloads();
+        }
 
         if view == 0 {
             ui.set_tiles(ModelRc::from(st.browse.model.clone()));
@@ -712,6 +717,7 @@ impl App {
         let io = self.io.clone();
         let weak = self.ui.clone();
         let fut = self.spawn_io(async move {
+            let item = sources::custom::with_full(&io.http, &item).await;
             // Videos and GIFs can't be drawn here; show their still picture instead.
             let (url, name) = if item.is_animated() {
                 (item.peek_url().to_string(), format!("{}-peek.{}", item.id, url_ext(item.peek_url())))
@@ -1136,6 +1142,7 @@ impl App {
             let (before, now) = (&st.config_before, &st.config);
             let sources_changed = before.enabled != now.enabled
                 || before.keys != now.keys
+                || before.custom_sources != now.custom_sources
                 || before.reddit != now.reddit
                 || before.show_nsfw != now.show_nsfw;
             let changed = before != now;
@@ -1410,9 +1417,11 @@ fn main() -> Result<()> {
     on!(on_reddit_logout, |a| a.reddit_logout());
     library::wire(&ui, &app);
     packs_view::wire(&ui, &app);
+    custom_view::wire(&ui, &app);
 
     app.refresh_source_choices();
     app.refresh_library();
+    app.adopt_downloads();
     app.search();
     if first_launch {
         app.offer_theme_choice();

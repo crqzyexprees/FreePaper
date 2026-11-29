@@ -3,6 +3,7 @@
 //! into `search()` below. Settings, the source picker and "All sources" pick it up.
 
 pub mod bing;
+pub mod custom;
 pub mod gifs;
 pub mod pexels;
 pub mod pixabay;
@@ -30,6 +31,8 @@ pub enum SourceKind {
     Giphy,
     Tenor,
     Wallsflow,
+    /// Addresses the person added themselves.
+    Custom,
 }
 
 /// What a source needs before it can be used.
@@ -41,7 +44,7 @@ pub enum Auth {
 }
 
 impl SourceKind {
-    pub const ALL: [SourceKind; 10] = [
+    pub const ALL: [SourceKind; 11] = [
         SourceKind::Wallhaven,
         SourceKind::Unsplash,
         SourceKind::Pexels,
@@ -52,6 +55,7 @@ impl SourceKind {
         SourceKind::Giphy,
         SourceKind::Tenor,
         SourceKind::Wallsflow,
+        SourceKind::Custom,
     ];
 
     /// Stable id used in config files and item ids.
@@ -67,6 +71,7 @@ impl SourceKind {
             SourceKind::Giphy => "giphy",
             SourceKind::Tenor => "tenor",
             SourceKind::Wallsflow => "wallsflow",
+            SourceKind::Custom => "custom",
         }
     }
 
@@ -87,6 +92,7 @@ impl SourceKind {
             SourceKind::Giphy => "Giphy",
             SourceKind::Tenor => "Tenor",
             SourceKind::Wallsflow => "Wallsflow",
+            SourceKind::Custom => "My sources",
         }
     }
 
@@ -99,6 +105,7 @@ impl SourceKind {
             SourceKind::Reddit => "Latest posts from subreddits you choose, using your own Reddit login.",
             SourceKind::WallpapersCraft => "Wallpapers pre-sized to your resolution. Single-tag search. No key needed.",
             SourceKind::Bing => "Bing's photo of the day for the last ~2 weeks. Ignores search text.",
+            SourceKind::Custom => "The websites and APIs you added yourself under “Your own sources” below.",
             SourceKind::Giphy => "GIFs (Filters → Videos & GIFs). Mostly small and short; best for fun. Needs a free API key.",
             SourceKind::Tenor => "GIFs (Filters → Videos & GIFs). Mostly small and short. Needs a free Google Cloud API key.",
             SourceKind::Wallsflow => {
@@ -127,6 +134,7 @@ impl SourceKind {
         match self {
             SourceKind::Wallhaven => "NSFW: needs your free Wallhaven API key (wallhaven.cc → Settings → Account → API Key).",
             SourceKind::Reddit => "NSFW: shows NSFW posts only if your Reddit account allows them.",
+            SourceKind::Custom => "Not filtered — what you see depends on the addresses you add.",
             SourceKind::Giphy | SourceKind::Tenor => "NSFW: switching it on loosens the content filter; nothing explicit is offered.",
             _ => "SFW only — this source doesn't offer NSFW content.",
         }
@@ -159,7 +167,7 @@ impl SourceKind {
 
     /// Offers video wallpapers as well as pictures.
     pub fn has_videos(self) -> bool {
-        matches!(self, SourceKind::Pexels | SourceKind::Pixabay) || self.animated_only()
+        matches!(self, SourceKind::Pexels | SourceKind::Pixabay | SourceKind::Custom) || self.animated_only()
     }
 
     /// Has nothing but GIFs/videos, so it sits out picture searches.
@@ -261,6 +269,7 @@ impl Page {
 pub struct Creds {
     pub key: Option<String>,
     pub reddit: Option<reddit::Session>,
+    pub custom: Vec<custom::CustomSource>,
 }
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -269,6 +278,7 @@ pub async fn search(kind: SourceKind, http: &reqwest::Client, creds: &Creds, q: 
     let key = || creds.key.as_deref().context("no API key — add one in Settings");
     let fut = async {
         match kind {
+            SourceKind::Custom => custom::search(http, &creds.custom, q).await,
             SourceKind::Pexels if q.videos => videos::pexels(http, key()?, q).await,
             SourceKind::Pixabay if q.videos => videos::pixabay(http, key()?, q).await,
             SourceKind::Giphy if q.videos => gifs::giphy(http, key()?, q).await,

@@ -127,6 +127,13 @@ impl Store {
         Ok(())
     }
 
+    /// Every file path the Downloads list already knows.
+    pub fn download_paths(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM downloads")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     /// Newest first; skips files that were deleted from disk since.
     pub fn downloads(&self) -> Result<Vec<Item>> {
         let mut stmt = self.conn.prepare("SELECT item, path FROM downloads ORDER BY downloaded_at DESC, rowid DESC")?;

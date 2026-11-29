@@ -19,6 +19,7 @@ Rust + Slint (chosen over Python for responsiveness).
   - keyless: `wallhaven`, `wallpaperscraft` (scraped tag pages; robots.txt disallows /search; 1 s crawl delay), `bing`
   - API key: `unsplash` (must ping `download_location` on download), `pexels`, `pixabay` (free API max 1280px)
   - `gifs.rs` — animated-only sources, answered only when `Query::videos`: `giphy`, `tenor` (API keys; mp4 preferred over gif), `wallsflow` (scraped category listings, search word = category slug; robots.txt disallows search and the download endpoint; 1 s crawl delay; unknown category redirects home → empty)
+  - `custom.rs` — `SourceKind::Custom` ("My sources") fans out over `config.custom_sources` (`CustomSource {name, url, key, api}`; placeholders `{query}` `{page}` `{key}`; key without `{key}` → `Authorization` header). JSON replies: `from_json` finds the list with the most media and picks full/thumb by field names. Web pages: `from_html` (linked images, `<video poster>`, `<img>`/srcset), read only if robots.txt allows; items from listing pages carry `Item::resolve_full` and `with_full` looks up the big picture on the detail page (marked main image, else og:image) when opened/downloaded. Form + list: `src/custom_view.rs`
   - `reddit` — per-user OAuth "installed app" flow, redirect `http://127.0.0.1:65010/callback`, refresh token in config
 - UI themes: `src/theme.rs` table of `Look` structs pushed into the Slint `Theme` global (colors, fonts, radius, texture index 0–4 → `ui/{paper,metal,stars,grunge,grid}`); Fluent `Palette.color-scheme` follows `Theme.dark`. Generic art-style names only — no franchise names/assets. Custom `PaperButton`/`PaperSwitch`/`PaperCheck`. Hover peek = medium image (`Item::preview_url`) revealed with a circular "water drop" clip
 - NSFW: opt-in `show_nsfw` in config → `Query::nsfw`; Wallhaven purity 110 without key / 111 with key, Reddit `over_18` posts
@@ -31,6 +32,7 @@ Rust + Slint (chosen over Python for responsiveness).
 - Vocabulary is in `GLOSSARY.md` (Source, Browse, Library, Collection, Rotation, Peek, Preview…) — use those words in UI text
 - **Testing caution:** sandboxing with `XDG_*_HOME` does NOT isolate Plasma — `--next` or Apply in a sandbox still changes the real desktop wallpaper. Always set `FREEPAPER_DRY_RUN=1` when testing anything that applies (it prints the Plasma script instead of sending it)
 - `src/plasma.rs` — apply wallpaper via D-Bus; `src/store.rs` — SQLite favorites/history/downloads (`~/.local/share/FreePaper/FreePaper.db`)
+- Files put into the wallpapers folder by hand are adopted into Downloads (`library::new_folder_files`; on startup, when Downloads opens, and before a Downloads Rotation step)
 - Disk: thumbs/previews cache in `~/.cache/FreePaper/`, downloaded/applied wallpapers in `~/Pictures/FreePaper/`
 
 ## Sites deliberately not added
@@ -46,6 +48,7 @@ Rust + Slint (chosen over Python for responsiveness).
 
 ## Next
 - Animated: the plugin (v2.17.0) is installed on the dev machine and plays an mp4 set by our script; applying from inside the app by clicking is still untried. GIFs are converted with libx264 → libopenh264 → libvpx-vp9 (asked for by name; ffmpeg's default for .mp4 here is mpeg4, which VAAPI can't decode). Battery-aware pause is left to the plugin's own setting
+- Own sources: a link ending in an image extension is trusted to be the file (MediaWiki `File:x.jpg` pages break this); no per-source on/off switch, only Remove
 - Packs: GNOME side untested; no list of installed packs or variant chooser yet
 - Wallpaper Engine files: import from a folder the person chooses (never Steam lookups); parked until such files exist
 - Sync between devices (parked)

@@ -47,6 +47,31 @@ fn ext_of(path: &Path) -> String {
 
 /// Turn a picture/GIF/video on disk into an `Item`. Animated files get a still
 /// frame (via ffmpeg) for the grid. Blocking: call off the UI thread.
+/// Pictures, GIFs and videos someone put into the wallpapers folder by hand:
+/// files there that the Downloads list (`known` paths) doesn't have yet.
+pub fn new_folder_files(folder: &Path, thumbs: &Path, known: &std::collections::HashSet<String>) -> Vec<(Item, std::path::PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && !known.contains(p.to_string_lossy().as_ref()))
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_lowercase();
+            // not hidden files, and not the video copies FreePaper makes of GIFs
+            !name.starts_with('.') && !name.ends_with(".gif.mp4") && !name.ends_with(".tmp.mp4")
+        })
+        .collect();
+    paths.sort();
+    paths.into_iter().filter_map(|p| item_from_file(&p, thumbs).ok().map(|item| (item, p))).collect()
+}
+
+/// Add those files to the Downloads list. Returns how many were new.
+pub fn adopt_folder_files(store: &crate::store::Store, folder: &Path, thumbs: &Path) -> usize {
+    let known = store.download_paths().unwrap_or_default();
+    let found = new_folder_files(folder, thumbs, &known);
+    found.iter().filter(|(item, path)| store.add_download(item, path).is_ok()).count()
+}
+
 pub fn item_from_file(path: &Path, thumbs: &Path) -> Result<Item> {
     let ext = ext_of(path);
     let animated = is_animated_ext(&ext);
@@ -161,6 +186,32 @@ impl App {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_library_open(true);
         }
+    }
+
+    /// Look for files added to the wallpapers folder from outside FreePaper and
+    /// list them under Downloads.
+    pub(crate) fn adopt_downloads(self: &Rc<Self>) {
+        let known = self.store.download_paths().unwrap_or_default();
+        let io = self.io.clone();
+        let fut = self.spawn_io(async move {
+            Ok(tokio::task::spawn_blocking(move || new_folder_files(&io.paths.wallpapers, &io.paths.thumbs, &known)).await?)
+        });
+        let app = self.clone();
+        crate::spawn_local(async move {
+            let Ok(found) = fut.await else { return };
+            if found.is_empty() {
+                return;
+            }
+            for (item, path) in &found {
+                if app.store.add_download(item, path).is_ok() {
+                    app.state.borrow_mut().downloaded.insert(item.id.clone());
+                }
+            }
+            let showing = app.state.borrow().view == 2;
+            if showing {
+                app.show_view(2);
+            }
+        });
     }
 
     fn library_pick(self: &Rc<Self>, view: i32, collection: i32) {
@@ -596,6 +647,28 @@ pub fn wire(ui: &AppWindow, app: &Rc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_files_become_downloads_once() {
+        let dir = std::env::temp_dir().join(format!("freepaper-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::new(4, 3).save(dir.join("mine.png")).unwrap();
+        image::RgbImage::new(2, 2).save(dir.join("known.png")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        std::fs::write(dir.join(".hidden.png"), "x").unwrap();
+        std::fs::write(dir.join("clip.gif.mp4"), "x").unwrap();
+
+        let store = crate::store::Store::open(&dir.join("t.db")).unwrap();
+        let known = item_from_file(&dir.join("known.png"), &dir).unwrap();
+        store.add_download(&known, &dir.join("known.png")).unwrap();
+
+        assert_eq!(adopt_folder_files(&store, &dir, &dir), 1);
+        let names: Vec<String> = store.downloads().unwrap().into_iter().map(|i| i.category).collect();
+        assert!(names.contains(&"mine.png".to_string()) && names.len() == 2, "{names:?}");
+        assert_eq!(adopt_folder_files(&store, &dir, &dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn intervals() {

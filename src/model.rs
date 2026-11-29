@@ -26,6 +26,10 @@ pub struct Item {
     /// Medium-size image (~1280–1920px) for hover peeks; empty → use `full_url`.
     #[serde(default)]
     pub preview_url: String,
+    /// `full_url` is only a small picture taken from a listing page; the page at
+    /// `page_url` has the big one (looked up when the wallpaper is opened or used).
+    #[serde(default)]
+    pub resolve_full: bool,
 }
 
 impl Item {

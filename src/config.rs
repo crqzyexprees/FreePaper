@@ -10,6 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::sources::custom::CustomSource;
 use crate::sources::{Auth, Creds, SourceKind, reddit};
 
 pub const DEFAULT_SUBREDDITS: &str = "wallpaper, wallpapers, WidescreenWallpaper, ImaginaryLandscapes";
@@ -38,6 +39,9 @@ pub struct Config {
     /// Offer "start hidden in the tray" at login.
     #[serde(default)]
     pub start_in_tray: bool,
+    /// Websites and APIs the person added themselves.
+    #[serde(default)]
+    pub custom_sources: Vec<CustomSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,6 +170,7 @@ impl Config {
     /// Has whatever credentials the source needs.
     pub fn is_ready(&self, kind: SourceKind) -> bool {
         match kind.auth() {
+            Auth::None if kind == SourceKind::Custom => !self.custom_sources.is_empty(),
             Auth::None => true,
             Auth::ApiKey => self.key(kind).is_some(),
             Auth::RedditLogin => self.reddit_logged_in(),
@@ -191,7 +196,11 @@ impl Config {
     }
 
     pub fn creds(&self, kind: SourceKind, reddit: Option<&reddit::Session>) -> Creds {
-        Creds { key: self.key(kind), reddit: if kind == SourceKind::Reddit { reddit.cloned() } else { None } }
+        Creds {
+            key: self.key(kind),
+            reddit: if kind == SourceKind::Reddit { reddit.cloned() } else { None },
+            custom: if kind == SourceKind::Custom { self.custom_sources.clone() } else { Vec::new() },
+        }
     }
 }
 

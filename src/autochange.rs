@@ -37,6 +37,7 @@ pub async fn download_full(http: &reqwest::Client, paths: &Paths, item: &Item) -
         }
         return Ok(local.to_path_buf());
     }
+    let item = &sources::custom::with_full(http, item).await;
     let ext = url_ext(&item.full_url);
     let dest = paths.wallpapers.join(format!("{}.{ext}", item.id));
     if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
@@ -145,6 +146,10 @@ pub async fn run_next(paths: &Paths) -> Result<Item> {
     }
     let store = Store::open(&paths.db)?;
     let http = net::client()?;
+    if config.auto.pool == Pool::Downloads {
+        // files put into the wallpapers folder by hand count as Downloads
+        crate::library::adopt_folder_files(&store, &paths.wallpapers, &paths.thumbs);
+    }
     let item = pick_next(&store, &config.auto, plasma::video_plugin_installed())?;
     let dest = download_and_apply(&http, paths, &item, config.key(SourceKind::Unsplash)).await?;
     store.add_history(&item)?;
