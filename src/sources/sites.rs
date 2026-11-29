@@ -76,7 +76,8 @@ pub fn wallhere_parse(html: &str, page: u32) -> Page {
 
 pub async fn wallhere(http: &reqwest::Client, q: &Query) -> Result<Page> {
     let page = q.page.max(1).to_string();
-    let mut params = vec![("page", page.as_str())];
+    // the site shows NSFW pictures unless told not to
+    let mut params = vec![("page", page.as_str()), ("NSFW", if q.nsfw { "on" } else { "off" })];
     if !q.text.trim().is_empty() {
         params.push(("q", q.text.trim()));
     }

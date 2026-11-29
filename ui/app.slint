@@ -651,7 +651,7 @@ export component AppWindow inherits Window {
     icon: @image-url("logo.png");
     preferred-width: 1100px;
     preferred-height: 760px;
-    min-width: 640px;
+    min-width: 760px;
     min-height: 460px;
     background: Theme.bg;
     default-font-size: 14px;
@@ -1424,16 +1424,18 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                // on its own line, so the buttons below fit a small window too
+                Text {
+                    text: root.preview-info;
+                    color: #EEE8DD;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+
                 HorizontalLayout {
                     spacing: 10px;
                     alignment: center;
 
-                    Text {
-                        text: root.preview-info;
-                        color: #EEE8DD;
-                        vertical-alignment: center;
-                    }
-                    Rectangle { width: 12px; }
                     if root.view != 5: PaperButton {
                         text: root.preview-favorite ? "♥ Favorited" : "♡ Favorite";
                         clicked => { root.toggle-favorite(root.preview-id); }
@@ -1853,7 +1855,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 Note {
-                                    text: "Off by default. Wallhaven (with your own API key), Reddit (if your account allows it) and Pixabay (safe search off) have NSFW results; Giphy and Tenor loosen their filter. Every other built-in source is always safe-for-work.";
+                                    text: "Off by default. Wallhaven (with your own API key), Reddit (if your account allows it), Pixabay (safe search off) and WallHere have NSFW results; Giphy and Tenor loosen their filter. Every other built-in source is always safe-for-work.";
                                 }
                             }
                         }

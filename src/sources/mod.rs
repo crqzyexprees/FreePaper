@@ -159,6 +159,7 @@ impl SourceKind {
             SourceKind::Reddit => "NSFW: shows NSFW posts only if your Reddit account allows them.",
             SourceKind::Custom => "Not filtered — what you see depends on the addresses you add.",
             SourceKind::Pixabay => "NSFW: switching it on turns off Pixabay's safe search (adult-flagged pictures and videos can appear). No extra key needed.",
+            SourceKind::WallHere => "NSFW: switching it on turns off WallHere's own NSFW filter. No key needed.",
             SourceKind::Giphy | SourceKind::Tenor => "NSFW: switching it on loosens the content filter; nothing explicit is offered.",
             _ => "",
         }
