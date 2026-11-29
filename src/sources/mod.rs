@@ -8,6 +8,7 @@ pub mod gifs;
 pub mod pexels;
 pub mod pixabay;
 pub mod reddit;
+pub mod sites;
 pub mod unsplash;
 pub mod videos;
 pub mod wallhaven;
@@ -31,6 +32,9 @@ pub enum SourceKind {
     Giphy,
     Tenor,
     Wallsflow,
+    WallHere,
+    WallpaperSafari,
+    WallpaperCave,
     /// Addresses the person added themselves.
     Custom,
 }
@@ -44,7 +48,7 @@ pub enum Auth {
 }
 
 impl SourceKind {
-    pub const ALL: [SourceKind; 11] = [
+    pub const ALL: [SourceKind; 14] = [
         SourceKind::Wallhaven,
         SourceKind::Unsplash,
         SourceKind::Pexels,
@@ -55,6 +59,9 @@ impl SourceKind {
         SourceKind::Giphy,
         SourceKind::Tenor,
         SourceKind::Wallsflow,
+        SourceKind::WallHere,
+        SourceKind::WallpaperSafari,
+        SourceKind::WallpaperCave,
         SourceKind::Custom,
     ];
 
@@ -71,6 +78,9 @@ impl SourceKind {
             SourceKind::Giphy => "giphy",
             SourceKind::Tenor => "tenor",
             SourceKind::Wallsflow => "wallsflow",
+            SourceKind::WallHere => "wallhere",
+            SourceKind::WallpaperSafari => "wallpapersafari",
+            SourceKind::WallpaperCave => "wallpapercave",
             SourceKind::Custom => "custom",
         }
     }
@@ -92,6 +102,9 @@ impl SourceKind {
             SourceKind::Giphy => "Giphy",
             SourceKind::Tenor => "Tenor",
             SourceKind::Wallsflow => "Wallsflow",
+            SourceKind::WallHere => "WallHere",
+            SourceKind::WallpaperSafari => "WallpaperSafari",
+            SourceKind::WallpaperCave => "Wallpaper Cave",
             SourceKind::Custom => "My sources",
         }
     }
@@ -105,6 +118,9 @@ impl SourceKind {
             SourceKind::Reddit => "Latest posts from subreddits you choose, using your own Reddit login.",
             SourceKind::WallpapersCraft => "Wallpapers pre-sized to your resolution. Single-tag search. No key needed.",
             SourceKind::Bing => "Bing's photo of the day for the last ~2 weeks. Ignores search text.",
+            SourceKind::WallHere => "Large searchable library. Pictures are up to 1600 px wide (the original needs the site's own download page). No key needed.",
+            SourceKind::WallpaperSafari => "Themed pages of wallpapers. Your search words pick the closest page. No key needed.",
+            SourceKind::WallpaperCave => "Fan-made albums: games, films, anime, teams. Search by album name, e.g. “forest” or “spider man”. No key needed.",
             SourceKind::Custom => "The websites and APIs you added yourself under “Your own sources” below.",
             SourceKind::Giphy => "GIFs (Filters → Videos & GIFs). Mostly small and short; best for fun. Needs a free API key.",
             SourceKind::Tenor => "GIFs (Filters → Videos & GIFs). Mostly small and short. Needs a free Google Cloud API key.",
@@ -296,6 +312,9 @@ pub async fn search(kind: SourceKind, http: &reqwest::Client, creds: &Creds, q: 
                 reddit::search(http, session, q).await
             }
             SourceKind::WallpapersCraft => wallpaperscraft::search(http, q).await,
+            SourceKind::WallHere => sites::wallhere(http, q).await,
+            SourceKind::WallpaperSafari => sites::safari(http, q).await,
+            SourceKind::WallpaperCave => sites::cave(http, q).await,
             SourceKind::Bing => bing::search(http, q).await,
         }
     };

@@ -90,7 +90,8 @@ pub fn is_animated_ext(ext: &str) -> bool {
 
 /// File extension from a URL path, defaulting to `jpg`.
 pub fn url_ext(url: &str) -> &str {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
+    // '!' starts an image-size suffix on some hosts ("photo.jpg!d")
+    let path = url.split(['?', '#', '!']).next().unwrap_or(url);
     let last = path.rsplit('/').next().unwrap_or(path);
     match last.rsplit_once('.') {
         Some((_, ext)) if !ext.is_empty() && ext.len() <= 5 => ext,

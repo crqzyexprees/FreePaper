@@ -17,6 +17,7 @@ Rust + Slint (chosen over Python for responsiveness).
 - `src/main.rs` — `App` controller: UI state, callbacks, per-source paging cursors, generation counters that drop stale results; `--next` runs headless
 - `src/sources/` — one adapter per site → normalised `model::Item`s; `SourceKind` enum lists them (add a variant + adapter to add a site)
   - keyless: `wallhaven`, `wallpaperscraft` (scraped tag pages; robots.txt disallows /search; 1 s crawl delay), `bing`
+  - `sites.rs` — keyless, scraped, 1 request/s per site: `wallhere` (search pages; full = the `!d` display image, ≤1600 px — the original is behind the site's captcha download, don't work around it), `wallpapersafari` (robots.txt disallows /search and /download: `/{slug}-wallpaper/` tag page, which the site redirects to its closest page; full file on `cdn.`, medium on `mcdn.`), `wallpapercave` (disallows /search, /w/, /download: `/{slug}-wallpapers` album page; the page's own `/wp/*.jpg` is both thumb and full, ~1 MB each)
   - API key: `unsplash` (must ping `download_location` on download), `pexels`, `pixabay` (free API max 1280px)
   - `gifs.rs` — animated-only sources, answered only when `Query::videos`: `giphy`, `tenor` (API keys; mp4 preferred over gif), `wallsflow` (scraped category listings, search word = category slug; robots.txt disallows search and the download endpoint; 1 s crawl delay; unknown category redirects home → empty)
   - `custom.rs` — `SourceKind::Custom` ("My sources") fans out over `config.custom_sources` (`CustomSource {name, url, key, api}`; placeholders `{query}` `{page}` `{key}`; key without `{key}` → `Authorization` header). JSON replies: `from_json` finds the list with the most media and picks full/thumb by field names. Web pages: `from_html` (linked images, `<video poster>`, `<img>`/srcset), read only if robots.txt allows; items from listing pages carry `Item::resolve_full` and `with_full` looks up the big picture on the detail page (marked main image, else og:image) when opened/downloaded. Form + list: `src/custom_view.rs`
@@ -38,6 +39,7 @@ Rust + Slint (chosen over Python for responsiveness).
 ## Sites deliberately not added
 - 4kwallpapers.com — Cloudflare bot challenge (don't bypass)
 - Backdrops — mobile app, no public API (private app API only)
+- Zedge — wallpaper pages are empty shells filled by its private app API; much of the content is paid
 - Reddit without login — JSON/RSS return 403/429 to unauthenticated clients
 
 ## Commands

@@ -1,0 +1,233 @@
+//! Wallpaper sites without an API, read from the pages their robots.txt
+//! leaves open: WallHere, WallpaperSafari and Wallpaper Cave.
+//!
+//! WallpaperSafari and Wallpaper Cave forbid /search, so the search words pick
+//! a tag page instead. Each site gets at most one request a second.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use regex::Regex;
+
+use super::{Page, Query};
+use crate::model::Item;
+
+const CRAWL_DELAY: Duration = Duration::from_secs(1);
+static LAST_REQUEST: LazyLock<tokio::sync::Mutex<HashMap<&'static str, Instant>>> = LazyLock::new(Default::default);
+
+/// Fetch a page politely. `None` when the site has no such page.
+async fn get(http: &reqwest::Client, site: &'static str, url: &str) -> Result<Option<(String, reqwest::Url)>> {
+    let wait = {
+        let mut last = LAST_REQUEST.lock().await;
+        let now = Instant::now();
+        let at = last.get(site).map(|t| (*t + CRAWL_DELAY).max(now)).unwrap_or(now);
+        last.insert(site, at);
+        at - now
+    };
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+    let resp = http.get(url).send().await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let resp = super::check(resp).await?;
+    let landed = resp.url().clone();
+    Ok(Some((resp.text().await?, landed)))
+}
+
+/// "Dark Forest!" → "dark-forest"
+pub fn slug(text: &str) -> String {
+    let dashed: String = text.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    dashed.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
+}
+
+fn title_case(slug: &str) -> String {
+    slug.replace('-', " ")
+}
+
+// ---- WallHere ----
+
+static WALLHERE_ITEM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<a href="(/en/wallpaper/(\d+))"\s+class="current-item-photo">\s*<img[^>]*?alt="([^"]*)"[^>]*?data-src="(https://c\.wallhere\.com/[^"!]+)!s2""#)
+        .expect("regex")
+});
+
+pub fn wallhere_parse(html: &str, page: u32) -> Page {
+    let items = WALLHERE_ITEM
+        .captures_iter(html)
+        .map(|c| Item {
+            id: format!("wallhere-{}", &c[2]),
+            source: "wallhere".into(),
+            page_url: format!("https://wallhere.com{}", &c[1]),
+            // "!d" is the picture the wallpaper's own page shows (up to 1600 px
+            // wide); the original sits behind the site's captcha download
+            full_url: format!("{}!d", &c[4]),
+            thumb_url: format!("{}!s2", &c[4]),
+            category: c[3].split(',').take(4).collect::<Vec<_>>().join(", "),
+            ..Item::default()
+        })
+        .collect();
+    let has_more = html.contains(&format!("page={}\"", page.max(1) + 1));
+    Page { items, has_more, total: None, cursor: None }
+}
+
+pub async fn wallhere(http: &reqwest::Client, q: &Query) -> Result<Page> {
+    let page = q.page.max(1).to_string();
+    let mut params = vec![("page", page.as_str())];
+    if !q.text.trim().is_empty() {
+        params.push(("q", q.text.trim()));
+    }
+    let url = reqwest::Url::parse_with_params("https://wallhere.com/en/wallpapers", &params)?;
+    Ok(match get(http, "wallhere", url.as_str()).await? {
+        Some((html, _)) => wallhere_parse(&html, q.page),
+        None => Page::empty(),
+    })
+}
+
+// ---- WallpaperSafari ----
+
+static SAFARI_ITEM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<a href="(/w/[^"]+)"[^>]*?data-img="https://mcdn\.wallpapersafari\.com/medium/([^"]+)"[^>]*?data-id="([^"]+)""#)
+        .expect("regex")
+});
+
+pub fn safari_parse(html: &str, title: &str) -> Page {
+    let mut seen = HashSet::new();
+    let items = SAFARI_ITEM
+        .captures_iter(html)
+        .filter(|c| seen.insert(c[3].to_string()))
+        .map(|c| Item {
+            id: format!("wallpapersafari-{}", &c[3]),
+            source: "wallpapersafari".into(),
+            page_url: format!("https://wallpapersafari.com{}", &c[1]),
+            full_url: format!("https://cdn.wallpapersafari.com/{}", &c[2]),
+            thumb_url: format!("https://mcdn.wallpapersafari.com/medium/{}", &c[2]),
+            preview_url: format!("https://mcdn.wallpapersafari.com/medium/{}", &c[2]),
+            category: title.into(),
+            ..Item::default()
+        })
+        .collect();
+    Page { items, has_more: false, total: None, cursor: None }
+}
+
+pub async fn safari(http: &reqwest::Client, q: &Query) -> Result<Page> {
+    if q.page > 1 {
+        return Ok(Page::empty()); // a tag page is one long page
+    }
+    let slug = slug(&q.text);
+    // the site forwards a tag address to its closest page
+    let url = if slug.is_empty() { "https://wallpapersafari.com/".to_string() } else { format!("https://wallpapersafari.com/{slug}-wallpaper/") };
+    Ok(match get(http, "wallpapersafari", &url).await? {
+        Some((html, _)) => safari_parse(&html, &title_case(&slug)),
+        None => Page::empty(),
+    })
+}
+
+// ---- Wallpaper Cave ----
+
+static CAVE_ITEM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<div class="wallpaper" id="wp(\d+)">[\s\S]{0,4000}?<img src="(/wp/[^"]+)" width="(\d+)" height="(\d+)" alt="([^"]*)" class="wimg""#)
+        .expect("regex")
+});
+
+pub fn cave_parse(html: &str, album: &str) -> Page {
+    let items = CAVE_ITEM
+        .captures_iter(html)
+        .map(|c| {
+            let file = format!("https://wallpapercave.com{}", &c[2]);
+            Item {
+                id: format!("wallpapercave-{}", &c[1]),
+                source: "wallpapercave".into(),
+                page_url: format!("{album}#wp{}", &c[1]),
+                // the album page shows the full-size file itself; there is no smaller one
+                thumb_url: file.clone(),
+                full_url: file,
+                width: c[3].parse().unwrap_or(0),
+                height: c[4].parse().unwrap_or(0),
+                category: c[5].to_string(),
+                ..Item::default()
+            }
+        })
+        .collect();
+    Page { items, has_more: false, total: None, cursor: None }
+}
+
+pub async fn cave(http: &reqwest::Client, q: &Query) -> Result<Page> {
+    let slug = slug(&q.text);
+    if q.page > 1 || slug.is_empty() {
+        return Ok(Page::empty()); // albums are found by name, one page each
+    }
+    let url = format!("https://wallpapercave.com/{slug}-wallpapers");
+    Ok(match get(http, "wallpapercave", &url).await? {
+        Some((html, landed)) => cave_parse(&html, landed.as_str()),
+        None => Page::empty(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slug("  Dark   Forest! "), "dark-forest");
+        assert_eq!(slug("4K"), "4k");
+        assert_eq!(slug(" ?? "), "");
+    }
+
+    #[test]
+    fn wallhere_items() {
+        let html = r#"<div class="item" data-w=510 data-h=340>
+            <a href="/en/wallpaper/1520111"  class="current-item-photo">
+                <img width=510 height=340   alt="forest,field,trees,nature,mother nature,sunset"
+                     src="https://c.wallhere.com/images/d0/d0/3c92-1520111.jpg!s1"
+                     data-src="https://c.wallhere.com/images/d0/d0/3c92-1520111.jpg!s2"></a>
+            <a href="/en/wallpapers?q=forest&amp;page=2">2</a>"#;
+        let page = wallhere_parse(html, 1);
+        assert_eq!(page.items.len(), 1);
+        let it = &page.items[0];
+        assert_eq!(it.id, "wallhere-1520111");
+        assert_eq!(it.full_url, "https://c.wallhere.com/images/d0/d0/3c92-1520111.jpg!d");
+        assert_eq!(it.category, "forest, field, trees, nature");
+        assert_eq!(crate::model::url_ext(&it.full_url), "jpg");
+        assert!(page.has_more && !wallhere_parse(html, 2).has_more);
+    }
+
+    #[test]
+    fn safari_and_cave_items() {
+        let html = r#"<a href="/w/04FkQ1" class="imgshadow" data-img="https://mcdn.wallpapersafari.com/medium/25/23/04FkQ1.jpg" data-id="04FkQ1" data-pageslug="x">
+                      <a href="/w/04FkQ1" class="imgshadow" data-img="https://mcdn.wallpapersafari.com/medium/25/23/04FkQ1.jpg" data-id="04FkQ1">"#;
+        let page = safari_parse(html, "forest");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].full_url, "https://cdn.wallpapersafari.com/25/23/04FkQ1.jpg");
+        assert_eq!(page.items[0].page_url, "https://wallpapersafari.com/w/04FkQ1");
+
+        let html = r#"<div class="wallpaper" id="wp422315">
+            <a href="/w/wp422315"><img src="/wp/tNh9fpm.jpg" width="2880" height="1800" alt="Forest Wallpaper" class="wimg" /></a>"#;
+        let page = cave_parse(html, "https://wallpapercave.com/forest-wallpapers");
+        let it = &page.items[0];
+        assert_eq!((it.id.as_str(), it.width, it.height), ("wallpapercave-422315", 2880, 1800));
+        assert_eq!(it.full_url, "https://wallpapercave.com/wp/tNh9fpm.jpg");
+        assert_eq!(it.page_url, "https://wallpapercave.com/forest-wallpapers#wp422315");
+    }
+
+    #[tokio::test]
+    #[ignore = "hits the live sites"]
+    async fn live_sites() {
+        let http = crate::net::client().unwrap();
+        let q = |text: &str| Query { text: text.into(), ..Query::default() };
+        for text in ["forest", "zzqqxxnothing"] {
+            let (a, b, c) = (wallhere(&http, &q(text)).await.unwrap(), safari(&http, &q(text)).await.unwrap(), cave(&http, &q(text)).await.unwrap());
+            println!("{text}: wallhere {} safari {} cave {}", a.items.len(), b.items.len(), c.items.len());
+            if text == "forest" {
+                assert!(a.items.len() > 10 && b.items.len() > 10 && c.items.len() > 10);
+            } else {
+                assert!(b.items.is_empty() && c.items.is_empty());
+            }
+        }
+        assert!(safari(&http, &q("")).await.unwrap().items.len() > 10);
+    }
+}
