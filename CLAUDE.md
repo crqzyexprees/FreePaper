@@ -27,7 +27,7 @@ Rust + Slint (chosen over Python for responsiveness).
 - `src/sources/videos.rs` — Pexels/Pixabay video wallpapers (`Query::videos`); `src/plasma.rs` applies videos/GIFs through the Smart Video Wallpaper Reborn plugin (`VideoUrls` JSON), GIF → mp4 via ffmpeg
 - Tray: Slint `SystemTrayIcon` (`Tray` in `ui/app.slint`), only when `org.kde.StatusNotifierWatcher` exists; single instance via `$XDG_RUNTIME_DIR/FreePaper.sock` (`FREEPAPER_SECOND_INSTANCE=1` bypasses it for dev)
 - Vocabulary is in `GLOSSARY.md` (Source, Browse, Library, Collection, Rotation, Peek, Preview…) — use those words in UI text
-- **Testing caution:** sandboxing with `XDG_*_HOME` does NOT isolate Plasma — `--next` or Apply in a sandbox still changes the real desktop wallpaper
+- **Testing caution:** sandboxing with `XDG_*_HOME` does NOT isolate Plasma — `--next` or Apply in a sandbox still changes the real desktop wallpaper. Always set `FREEPAPER_DRY_RUN=1` when testing anything that applies (it prints the Plasma script instead of sending it)
 - `src/plasma.rs` — apply wallpaper via D-Bus; `src/store.rs` — SQLite favorites/history/downloads (`~/.local/share/FreePaper/FreePaper.db`)
 - Disk: thumbs/previews cache in `~/.cache/FreePaper/`, downloaded/applied wallpapers in `~/Pictures/FreePaper/`
 

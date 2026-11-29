@@ -6,7 +6,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+/// Set while testing: nothing is sent to Plasma, so the real desktop can't change.
+/// (`XDG_*_HOME` sandboxes don't isolate Plasma — it is one desktop per session.)
+pub const DRY_RUN_ENV: &str = "FREEPAPER_DRY_RUN";
+
 async fn evaluate(script: String) -> Result<String> {
+    if std::env::var_os(DRY_RUN_ENV).is_some() {
+        eprintln!("[dry run] not sent to Plasma:\n{script}");
+        return Ok(String::new());
+    }
     let conn = zbus::Connection::session().await.context("connecting to session D-Bus")?;
     let reply = conn
         .call_method(
