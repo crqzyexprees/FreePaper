@@ -153,7 +153,7 @@ impl SourceKind {
             SourceKind::Custom => "Not filtered — what you see depends on the addresses you add.",
             SourceKind::Pixabay => "NSFW: switching it on turns off Pixabay's safe search (adult-flagged pictures and videos can appear). No extra key needed.",
             SourceKind::Giphy | SourceKind::Tenor => "NSFW: switching it on loosens the content filter; nothing explicit is offered.",
-            _ => "SFW only — this source doesn't offer NSFW content.",
+            _ => "",
         }
     }
 

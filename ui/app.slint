@@ -501,7 +501,7 @@ component SourceCard inherits Card {
                     }
                 }
                 Note { text: root.source.about; }
-                Text {
+                if root.source.nsfw-note != "": Text {
                     text: root.source.nsfw-note;
                     font-size: 11px;
                     color: Theme.muted;
@@ -1562,29 +1562,6 @@ export component AppWindow inherits Window {
                             padding: 14px;
                             spacing: 8px;
                             HorizontalLayout {
-                                spacing: 12px;
-                                Text {
-                                    text: "Show NSFW results (18+)";
-                                    color: Theme.text;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                }
-                                PaperSwitch {
-                                    checked: root.show-nsfw;
-                                    toggled(on) => { root.nsfw-toggled(on); }
-                                }
-                            }
-                            Note {
-                                text: "Off by default. Wallhaven (with your own API key), Reddit (if your account allows it) and Pixabay (safe search off) have NSFW results; Giphy and Tenor loosen their filter. Every other built-in source is always safe-for-work.";
-                            }
-                        }
-                    }
-
-                    Card {
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 8px;
-                            HorizontalLayout {
                                 spacing: 10px;
                                 Text {
                                     text: "Animated wallpapers";
@@ -1806,6 +1783,32 @@ export component AppWindow inherits Window {
                                         enabled: !root.custom-busy && (root.custom-website != "" || root.custom-api != "");
                                         clicked => { root.custom-add(); }
                                     }
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 4px; }
+                        DashedRule { }
+                        SectionTitle { text: "NSFW"; }
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        text: "Show NSFW results (18+)";
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    PaperSwitch {
+                                        checked: root.show-nsfw;
+                                        toggled(on) => { root.nsfw-toggled(on); }
+                                    }
+                                }
+                                Note {
+                                    text: "Off by default. Wallhaven (with your own API key), Reddit (if your account allows it) and Pixabay (safe search off) have NSFW results; Giphy and Tenor loosen their filter. Every other built-in source is always safe-for-work.";
                                 }
                             }
                         }
