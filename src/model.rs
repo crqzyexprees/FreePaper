@@ -23,9 +23,17 @@ pub struct Item {
     /// Unsplash asks apps to hit this endpoint when a photo is downloaded.
     #[serde(default)]
     pub download_ping: Option<String>,
+    /// Medium-size image (~1280–1920px) for hover peeks; empty → use `full_url`.
+    #[serde(default)]
+    pub preview_url: String,
 }
 
 impl Item {
+    /// What the hover peek downloads: a medium image when the site offers one.
+    pub fn peek_url(&self) -> &str {
+        if self.preview_url.is_empty() { &self.full_url } else { &self.preview_url }
+    }
+
     pub fn label(&self) -> String {
         let mut s = if self.width > 0 {
             format!("{}×{}", self.width, self.height)

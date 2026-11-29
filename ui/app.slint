@@ -1,4 +1,7 @@
-import { Button, LineEdit, ComboBox, CheckBox, ScrollView, Spinner, Switch, Palette } from "std-widgets.slint";
+// FreePaper UI — rustic "kraft paper" theme taken from the logo:
+// crumpled paper, cream clouds, forest greens, a burnt-orange sun and a dashed flight path.
+
+import { LineEdit, ComboBox, ScrollView, Palette } from "std-widgets.slint";
 
 export struct Tile {
     id: string,
@@ -17,13 +20,211 @@ export struct SourceRow {
     key: string,
     status: string,
     ready: bool,
+    key-optional: bool,
+    nsfw-note: string,
 }
 
-// Shared motion curves so everything moves the same way.
+global Theme {
+    out property <color> paper: #D9BE96;
+    out property <color> cream: #F5EBD7;
+    out property <color> cream-hi: #FBF5EA;
+    out property <color> line: #CDB48E;
+    out property <color> ink: #3B2A1A;
+    out property <color> ink-soft: #6E563B;
+    out property <color> muted: #8F7B62;
+    out property <color> forest: #3F5132;
+    out property <color> forest-hi: #506842;
+    out property <color> sage: #8C9A6B;
+    out property <color> sun: #C9642E;
+    out property <color> sun-hi: #DB7A42;
+    out property <color> ok: #4E6B3A;
+    out property <color> night: #1F1A14;
+    out property <string> serif: "Noto Serif";
+}
+
+// Shared motion so everything moves the same way.
 global Motion {
-    out property <duration> fast: 140ms;
+    out property <duration> fast: 120ms;
     out property <duration> normal: 220ms;
     out property <duration> slow: 320ms;
+}
+
+// ---------------------------------------------------------------- widgets
+
+component PaperButton {
+    in property <string> text;
+    in property <bool> primary;   // forest green
+    in property <bool> accent;    // burnt orange (used on the dark preview backdrop)
+    in property <bool> selected;  // tab state
+    in property <bool> enabled: true;
+    callback clicked();
+
+    property <bool> filled: root.primary || root.selected || root.accent;
+    property <color> fill: root.accent ? (ta.has-hover ? Theme.sun-hi : Theme.sun) : (ta.has-hover ? Theme.forest-hi : Theme.forest);
+
+    min-width: label.preferred-width + 28px;
+    preferred-width: label.preferred-width + 28px;
+    min-height: 34px;
+    max-height: 34px;
+
+    // hard paper shadow (no blur: cheap to draw)
+    Rectangle {
+        y: 2px;
+        width: 100%;
+        height: 100%;
+        border-radius: 7px;
+        background: #3B2A1A40;
+    }
+
+    Rectangle {
+        y: ta.pressed ? 1px : 0px;
+        animate y { duration: 60ms; }
+        width: 100%;
+        height: 100%;
+        border-radius: 7px;
+        background: !root.enabled ? #DCCBAD : root.filled ? root.fill : (ta.has-hover ? Theme.cream-hi : Theme.cream);
+        animate background { duration: Motion.fast; }
+        border-width: root.filled ? 0px : 1px;
+        border-color: Theme.line;
+
+        label := Text {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            text: root.text;
+            color: !root.enabled ? Theme.muted : root.filled ? Theme.cream-hi : Theme.ink;
+            font-size: 14px;
+            font-weight: root.filled ? 600 : 500;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PaperSwitch {
+    in-out property <bool> checked;
+    callback toggled();
+
+    width: 46px;
+    height: 26px;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 13px;
+        background: root.checked ? Theme.forest : #CBB592;
+        animate background { duration: Motion.normal; }
+        border-width: 1px;
+        border-color: root.checked ? Theme.forest : Theme.line;
+    }
+
+    Rectangle {
+        x: root.checked ? root.width - self.width - 3px : 3px;
+        animate x { duration: Motion.normal; easing: ease-out; }
+        y: 3px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: Theme.cream-hi;
+        drop-shadow-blur: 2px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: #00000040;
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
+component PaperCheck {
+    in property <string> text;
+    in-out property <bool> checked;
+    callback toggled();
+
+    HorizontalLayout {
+        spacing: 7px;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border-width: 1.5px;
+                border-color: root.checked ? Theme.forest : Theme.ink-soft;
+                background: root.checked ? Theme.forest : Theme.cream-hi;
+                animate background { duration: Motion.fast; }
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: "✓";
+                    color: Theme.cream-hi;
+                    opacity: root.checked ? 1 : 0;
+                    font-size: 13px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: Theme.ink;
+            font-size: 14px;
+            vertical-alignment: center;
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
+// A spinning "sun" arc.
+component PaperSpinner {
+    in property <length> size: 34px;
+    width: root.size;
+    height: root.size;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 34;
+        viewbox-height: 34;
+        commands: "M 17 3 A 14 14 0 1 1 3 17";
+        stroke: Theme.sun;
+        stroke-width: 3px;
+        stroke-line-cap: round;
+        transform-rotation: mod(animation-tick() / 1ms, 1100) / 1100 * 360deg;
+    }
+}
+
+// The dashed flight path from the logo, used as a divider.
+component DashedRule {
+    in property <color> color: Theme.ink-soft;
+    height: 2px;
+
+    for i in floor(self.width / 14px): Rectangle {
+        x: i * 14px;
+        width: 8px;
+        height: 2px;
+        border-radius: 1px;
+        background: root.color;
+        opacity: 0.55;
+    }
 }
 
 component HeartButton inherits Rectangle {
@@ -34,15 +235,17 @@ component HeartButton inherits Rectangle {
     width: 32px;
     height: 32px;
     border-radius: 16px;
-    background: ta.has-hover ? #000000d0 : #00000080;
+    background: ta.has-hover ? Theme.cream-hi : #F5EBD7E6;
+    border-width: 1px;
+    border-color: Theme.line;
     animate background { duration: Motion.fast; }
 
     Text {
         width: 100%;
         height: 100%;
         text: root.on ? "♥" : "♡";
-        color: root.on ? #ff5c7a : #ffffff;
-        font-size: 18px;
+        color: root.on ? Theme.sun : Theme.ink-soft;
+        font-size: 17px;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -55,78 +258,137 @@ component HeartButton inherits Rectangle {
     }
 }
 
-component TileCard inherits Rectangle {
+// A wallpaper mounted on a cream photo mat.
+component TileCard {
     in property <Tile> tile;
     callback clicked();
     callback favorite-clicked();
+    // hover-to-peek: fires `peek(true)` after a short dwell, `peek(false)` on leave
+    callback peek(bool);
 
-    border-radius: 10px;
-    clip: true;
-    // static placeholder until the thumbnail fades in (no per-tile animation cost)
-    background: @linear-gradient(135deg, #2e2e35 0%, #24242a 100%);
+    property <bool> hovered: main-ta.has-hover || heart.hovered;
+    property <bool> peeking;
 
-    Image {
-        width: 100%;
-        height: 100%;
-        source: root.tile.thumb;
-        image-fit: cover;
-        opacity: root.tile.loaded ? 1 : 0;
-        animate opacity { duration: Motion.slow; easing: ease-out; }
-        // gentle zoom on hover
-        transform-scale: main-ta.has-hover || heart.hovered ? 1.045 : 1.0;
-        animate transform-scale { duration: Motion.slow; easing: ease-out; }
+    Timer {
+        interval: 450ms;
+        running: root.hovered && !root.peeking && root.tile.loaded;
+        triggered => {
+            root.peeking = true;
+            root.peek(true);
+        }
     }
-
-    main-ta := TouchArea {
-        width: 100%;
-        height: 100%;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-
-    Rectangle {
-        y: parent.height - self.height;
-        width: 100%;
-        height: 30px;
-        background: @linear-gradient(0deg, #000000c0 0%, #00000000 100%);
-        opacity: main-ta.has-hover || heart.hovered ? 1 : 0;
-        animate opacity { duration: Motion.normal; easing: ease-out; }
-        // fully transparent → don't draw at all (avoids an offscreen layer per tile)
-        visible: self.opacity > 0.01;
-
-        Text {
-            x: 10px;
-            width: parent.width - 20px;
-            height: 100%;
-            text: root.tile.label;
-            color: #ffffff;
-            font-size: 12px;
-            vertical-alignment: center;
-            overflow: elide;
+    changed hovered => {
+        if (!root.hovered && root.peeking) {
+            root.peeking = false;
+            root.peek(false);
         }
     }
 
-    heart := HeartButton {
-        x: parent.width - self.width - 8px;
-        y: 8px;
-        on: root.tile.favorite;
-        opacity: root.tile.favorite || main-ta.has-hover || self.hovered ? 1 : 0;
-        animate opacity { duration: Motion.normal; easing: ease-out; }
-        visible: self.opacity > 0.01;
-        clicked => { root.favorite-clicked(); }
+    // hard shadow, no blur
+    Rectangle {
+        x: 3px;
+        y: 4px;
+        width: 100%;
+        height: 100%;
+        border-radius: 5px;
+        background: #3B2A1A38;
+    }
+
+    Rectangle {
+        y: root.hovered ? -3px : 0px;
+        animate y { duration: Motion.normal; easing: ease-out; }
+        width: 100%;
+        height: 100%;
+        border-radius: 5px;
+        background: Theme.cream;
+        border-width: 1px;
+        border-color: #E2D2B4;
+
+        Rectangle {
+            x: 7px;
+            y: 7px;
+            width: parent.width - 14px;
+            height: parent.height - 14px;
+            border-radius: 3px;
+            clip: true;
+            // static placeholder until the thumbnail fades in
+            background: @linear-gradient(135deg, #DCC7A3 0%, #CDB48E 100%);
+
+            Image {
+                width: 100%;
+                height: 100%;
+                source: root.tile.thumb;
+                image-fit: cover;
+                opacity: root.tile.loaded ? 1 : 0;
+                animate opacity { duration: Motion.slow; easing: ease-out; }
+                transform-scale: root.hovered ? 1.045 : 1.0;
+                animate transform-scale { duration: Motion.slow; easing: ease-out; }
+            }
+
+            Rectangle {
+                y: parent.height - self.height;
+                width: 100%;
+                height: 30px;
+                background: @linear-gradient(0deg, #2A1E12C8 0%, #2A1E1200 100%);
+                opacity: root.hovered ? 1 : 0;
+                animate opacity { duration: Motion.normal; easing: ease-out; }
+                // fully transparent → not drawn at all (no offscreen layer per tile)
+                visible: self.opacity > 0.01;
+
+                Text {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    height: 100%;
+                    text: root.tile.label;
+                    color: Theme.cream-hi;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        main-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                if (root.peeking) {
+                    root.peeking = false;
+                    root.peek(false);
+                }
+                root.clicked();
+            }
+        }
+
+        heart := HeartButton {
+            x: parent.width - self.width - 12px;
+            y: 12px;
+            on: root.tile.favorite;
+            opacity: root.tile.favorite || root.hovered ? 1 : 0;
+            animate opacity { duration: Motion.normal; easing: ease-out; }
+            visible: self.opacity > 0.01;
+            clicked => { root.favorite-clicked(); }
+        }
     }
 }
 
 component SectionTitle inherits Text {
-    font-size: 16px;
+    font-family: Theme.serif;
+    font-size: 17px;
     font-weight: 700;
+    color: Theme.ink;
+}
+
+component Note inherits Text {
+    font-size: 12px;
+    color: Theme.ink-soft;
+    wrap: word-wrap;
 }
 
 component Card inherits Rectangle {
-    border-radius: 10px;
-    background: Palette.alternate-background;
+    border-radius: 8px;
+    background: Theme.cream-hi;
     border-width: 1px;
-    border-color: Palette.border;
+    border-color: Theme.line;
 }
 
 component SourceCard inherits Card {
@@ -151,54 +413,71 @@ component SourceCard inherits Card {
                     alignment: start;
                     Text {
                         text: root.source.name;
+                        font-family: Theme.serif;
                         font-size: 15px;
-                        font-weight: 600;
+                        font-weight: 700;
+                        color: Theme.ink;
                     }
                     Text {
                         text: root.source.status;
                         font-size: 12px;
                         vertical-alignment: center;
-                        color: !root.source.enabled ? #8b8b96 : root.source.ready ? #3fb950 : #d29922;
+                        color: !root.source.enabled ? Theme.muted : root.source.ready ? Theme.ok : Theme.sun;
                     }
                 }
+                Note { text: root.source.about; }
                 Text {
-                    text: root.source.about;
-                    font-size: 12px;
-                    opacity: 0.7;
+                    text: root.source.nsfw-note;
+                    font-size: 11px;
+                    color: Theme.muted;
                     wrap: word-wrap;
                 }
             }
 
-            Switch {
-                checked: root.source.enabled;
-                toggled => { root.toggled(self.checked); }
+            VerticalLayout {
+                alignment: center;
+                PaperSwitch {
+                    checked: root.source.enabled;
+                    toggled => { root.toggled(self.checked); }
+                }
             }
         }
 
-        if root.source.needs-key: HorizontalLayout {
+        if root.source.needs-key || root.source.key-optional: HorizontalLayout {
             spacing: 8px;
             LineEdit {
                 horizontal-stretch: 1;
                 input-type: password;
-                placeholder-text: "Paste your " + root.source.name + " API key";
+                placeholder-text: root.source.key-optional
+                    ? "Optional " + root.source.name + " API key — unlocks NSFW results"
+                    : "Paste your " + root.source.name + " API key";
                 text: root.source.key;
                 edited(text) => { root.key-edited(text); }
             }
-            Button {
-                text: "Get a free key ↗";
+            PaperButton {
+                text: root.source.key-optional ? "Get your key ↗" : "Get a free key ↗";
                 clicked => { root.get-key(); }
             }
         }
     }
 }
 
+// ---------------------------------------------------------------- window
+
 export component AppWindow inherits Window {
     title: "FreePaper";
-    icon: @image-url("icon.svg");
+    icon: @image-url("logo.png");
     preferred-width: 1100px;
     preferred-height: 760px;
-    min-width: 600px;
+    min-width: 640px;
     min-height: 460px;
+    background: Theme.paper;
+    default-font-size: 14px;
+
+    // The theme is light kraft paper whatever the system scheme is.
+    init => {
+        Palette.color-scheme = ColorScheme.light;
+    }
 
     // ---- state driven from Rust ----
     in property <[Tile]> tiles;
@@ -219,6 +498,22 @@ export component AppWindow inherits Window {
     in-out property <bool> cat-anime: true;
     in-out property <bool> cat-people: false;
     in property <bool> show-categories: true;
+    // sorting for Favorites / Downloads / History
+    in-out property <int> local-sort-index: 0;
+    // 0 = fit to width, otherwise index + 1 columns
+    in-out property <int> columns-index: 0;
+
+    // hover peek
+    in property <bool> peek-open;
+    in property <string> peek-id;
+    in property <image> peek-thumb;
+    in property <image> peek-image;
+    in property <bool> peek-loaded;
+    in property <bool> peek-left;
+    in property <string> peek-info;
+
+    // content
+    in property <bool> show-nsfw;
 
     // preview overlay
     in property <bool> preview-open;
@@ -252,6 +547,10 @@ export component AppWindow inherits Window {
     callback search();
     callback load-more();
     callback switch-view(int);
+    callback local-sort-changed();
+    callback columns-changed();
+    callback peek-tile(string, bool, bool);
+    callback nsfw-toggled(bool);
     callback open-tile(string);
     callback toggle-favorite(string);
     callback apply-preview();
@@ -286,54 +585,104 @@ export component AppWindow inherits Window {
         }
     }
 
+    // crumpled kraft paper behind everything
+    Image {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        source: @image-url("paper.jpg");
+        horizontal-tiling: repeat;
+        vertical-tiling: repeat;
+    }
+
     VerticalLayout {
-        padding: 12px;
+        padding: 14px;
+        padding-top: 12px;
         spacing: 10px;
 
         HorizontalLayout {
             spacing: 8px;
 
-            Button {
-                text: "Browse";
-                primary: root.view == 0;
-                clicked => { root.switch-view(0); }
+            Image {
+                source: @image-url("logo.png");
+                width: 38px;
+                height: 38px;
             }
-            Button {
-                text: "Favorites";
-                primary: root.view == 1;
-                clicked => { root.switch-view(1); }
+            Text {
+                text: "FreePaper";
+                font-family: Theme.serif;
+                font-size: 22px;
+                font-weight: 700;
+                color: Theme.ink;
+                vertical-alignment: center;
             }
-            Button {
-                text: "Downloads";
-                primary: root.view == 2;
-                clicked => { root.switch-view(2); }
-            }
-            Button {
-                text: "History";
-                primary: root.view == 3;
-                clicked => { root.switch-view(3); }
+            Rectangle { width: 10px; }
+
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 6px;
+                    PaperButton {
+                        text: "⟳ Refresh";
+                        selected: root.view == 0;
+                        // on the results tab it re-runs the search; elsewhere it returns to results
+                        clicked => {
+                            if (root.view == 0) {
+                                root.search();
+                            } else {
+                                root.switch-view(0);
+                            }
+                        }
+                    }
+                    PaperButton {
+                        text: "Favorites";
+                        selected: root.view == 1;
+                        clicked => { root.switch-view(1); }
+                    }
+                    PaperButton {
+                        text: "Downloads";
+                        selected: root.view == 2;
+                        clicked => { root.switch-view(2); }
+                    }
+                    PaperButton {
+                        text: "History";
+                        selected: root.view == 3;
+                        clicked => { root.switch-view(3); }
+                    }
+                }
             }
 
             Rectangle { width: 4px; }
 
-            LineEdit {
+            VerticalLayout {
+                alignment: center;
                 horizontal-stretch: 1;
-                placeholder-text: "Search wallpapers…  (e.g. mountains, cyberpunk, minimal)";
-                text <=> root.query-text;
-                accepted => { root.search(); }
+                LineEdit {
+                    placeholder-text: "Search wallpapers…  (mountains, forest, minimal)";
+                    text <=> root.query-text;
+                    accepted => { root.search(); }
+                }
             }
-            Button {
-                text: "Search";
-                clicked => { root.search(); }
+            VerticalLayout {
+                alignment: center;
+                PaperButton {
+                    text: "Search";
+                    primary: true;
+                    clicked => { root.search(); }
+                }
             }
-            Button {
-                text: "⚙ Settings";
-                clicked => { root.open-settings(); }
+            VerticalLayout {
+                alignment: center;
+                PaperButton {
+                    text: "⚙ Settings";
+                    clicked => { root.open-settings(); }
+                }
             }
         }
 
         if root.view == 0: HorizontalLayout {
-            spacing: 10px;
+            spacing: 12px;
             alignment: start;
 
             ComboBox {
@@ -351,38 +700,69 @@ export component AppWindow inherits Window {
                 current-index <=> root.min-res-index;
                 selected => { root.search(); }
             }
-            if root.show-categories: CheckBox {
+            if root.show-categories: PaperCheck {
                 text: "General";
                 checked <=> root.cat-general;
                 toggled => { root.search(); }
             }
-            if root.show-categories: CheckBox {
+            if root.show-categories: PaperCheck {
                 text: "Anime";
                 checked <=> root.cat-anime;
                 toggled => { root.search(); }
             }
-            if root.show-categories: CheckBox {
+            if root.show-categories: PaperCheck {
                 text: "People";
                 checked <=> root.cat-people;
                 toggled => { root.search(); }
             }
+            ComboBox {
+                model: ["Auto per row", "2 per row", "3 per row", "4 per row", "5 per row", "6 per row"];
+                current-index <=> root.columns-index;
+                selected => { root.columns-changed(); }
+            }
         }
+
+        if root.view != 0: HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+            Text {
+                text: "Sort by";
+                font-family: Theme.serif;
+                color: Theme.ink;
+                vertical-alignment: center;
+            }
+            ComboBox {
+                model: ["New", "Old", "Hot — most used", "Best — highest resolution", "Random", "By site"];
+                current-index <=> root.local-sort-index;
+                selected => { root.local-sort-changed(); }
+            }
+            ComboBox {
+                model: ["Auto per row", "2 per row", "3 per row", "4 per row", "5 per row", "6 per row"];
+                current-index <=> root.columns-index;
+                selected => { root.columns-changed(); }
+            }
+        }
+
+        DashedRule { }
 
         Rectangle {
             vertical-stretch: 1;
 
             grid := ScrollView {
-                property <length> gap: 12px;
+                property <length> gap: 16px;
                 property <length> min-tile: 240px;
-                property <int> cols: max(1, floor((self.visible-width - self.gap) / (self.min-tile + self.gap)));
+                property <int> cols: root.columns-index > 0
+                    ? root.columns-index + 1
+                    : max(1, floor((self.visible-width - self.gap) / (self.min-tile + self.gap)));
                 property <length> tile-w: (self.visible-width - self.gap * (self.cols + 1)) / self.cols;
-                property <length> tile-h: self.tile-w * 9 / 16;
+                // photo area stays 16:9 inside the 7px mat
+                property <length> tile-h: (self.tile-w - 14px) * 9 / 16 + 14px;
                 property <int> rows: ceil(root.tiles.length / self.cols);
 
                 width: 100%;
                 height: 100%;
                 content-width: self.visible-width;
-                content-height: self.rows * (self.tile-h + self.gap) + self.gap + 56px;
+                content-height: self.rows * (self.tile-h + self.gap) + self.gap + 60px;
 
                 changed content-y => { root.maybe-load-more(); }
                 changed content-height => { root.maybe-load-more(); }
@@ -396,44 +776,184 @@ export component AppWindow inherits Window {
                     tile: t;
                     clicked => { root.open-tile(t.id); }
                     favorite-clicked => { root.toggle-favorite(t.id); }
+                    // show the peek on the side away from this tile
+                    peek(on) => { root.peek-tile(t.id, on, self.absolute-position.x + self.width / 2 > root.width / 2); }
                 }
 
-                if root.busy && root.tiles.length > 0: Spinner {
+                if root.busy && root.tiles.length > 0: PaperSpinner {
                     x: (grid.visible-width - self.width) / 2;
-                    y: grid.content-height - 46px;
-                    width: 32px;
-                    height: 32px;
-                    indeterminate: true;
+                    y: grid.content-height - 48px;
                 }
             }
 
             if root.tiles.length == 0: Rectangle {
-                if root.busy: Spinner {
+                if root.busy: PaperSpinner {
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
-                    width: 40px;
-                    height: 40px;
-                    indeterminate: true;
+                    size: 44px;
                 }
-                if !root.busy: Text {
-                    x: 24px;
-                    width: parent.width - 48px;
-                    height: 100%;
-                    text: root.empty-text;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    wrap: word-wrap;
-                    opacity: 0.6;
-                    font-size: 15px;
+                if !root.busy: VerticalLayout {
+                    alignment: center;
+                    spacing: 14px;
+                    padding: 24px;
+                    HorizontalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("logo.png");
+                            width: 110px;
+                            height: 110px;
+                            opacity: 0.9;
+                        }
+                    }
+                    Text {
+                        text: root.empty-text;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                        font-family: Theme.serif;
+                        font-size: 16px;
+                        color: Theme.ink-soft;
+                    }
                 }
             }
         }
 
         Text {
             text: root.status;
-            font-size: 12px;
-            opacity: 0.7;
+            font-family: Theme.serif;
+            font-italic: true;
+            font-size: 13px;
+            color: Theme.ink-soft;
             overflow: elide;
+        }
+    }
+
+    // ---- hover peek: a bigger look without opening the preview ----
+    // No TouchArea inside, so the pointer passes through to the tile underneath.
+    Rectangle {
+        property <length> w: min(root.width * 0.55, 980px);
+        width: self.w;
+        height: (self.w - 16px) * 9 / 16 + 16px + 28px;
+        x: root.peek-left ? 20px : root.width - self.width - 20px;
+        y: max(64px, (root.height - self.height) / 2);
+        opacity: root.peek-open ? 1 : 0;
+        animate opacity { duration: Motion.normal; easing: ease-out; }
+        visible: self.opacity > 0.01;
+        transform-scale: root.peek-open ? 1.0 : 0.95;
+        animate transform-scale { duration: Motion.slow; easing: ease-out; }
+
+        Rectangle {
+            x: 5px;
+            y: 6px;
+            width: 100%;
+            height: 100%;
+            border-radius: 8px;
+            background: #3B2A1A55;
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 8px;
+            background: Theme.cream;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            photo := Rectangle {
+                // distance from the centre to a corner: how far the drop must spread
+                property <length> reach: sqrt((self.width / 1px) * (self.width / 1px) + (self.height / 1px) * (self.height / 1px)) / 2 * 1px;
+                x: 8px;
+                y: 8px;
+                width: parent.width - 16px;
+                height: (parent.width - 16px) * 9 / 16;
+                border-radius: 5px;
+                clip: true;
+                background: #CDB48E;
+
+                // 1) the small thumbnail stretched up: soft and blurry while we wait
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.peek-thumb;
+                    image-fit: cover;
+                }
+                Rectangle {
+                    background: Theme.cream;
+                    opacity: root.peek-loaded ? 0 : 0.22;
+                    animate opacity { duration: 500ms; }
+                }
+
+                // a droplet pulsing in the middle while the sharp image downloads
+                if root.peek-open && !root.peek-loaded: Rectangle {
+                    property <float> t: mod(animation-tick() / 1ms, 1100) / 1100;
+                    width: 12px + self.t * 46px;
+                    height: self.width;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: self.width / 2;
+                    border-width: 2px;
+                    border-color: Theme.cream-hi;
+                    opacity: 1 - self.t;
+                }
+
+                // 2) water-drop reveal: the sharp image spreads out from the centre
+                drop := Rectangle {
+                    property <length> r: root.peek-loaded ? photo.reach : 0px;
+                    animate r { duration: 750ms; easing: cubic-bezier(0.22, 0.8, 0.25, 1); }
+                    x: photo.width / 2 - self.r;
+                    y: photo.height / 2 - self.r;
+                    width: self.r * 2;
+                    height: self.r * 2;
+                    border-radius: self.r;
+                    clip: true;
+
+                    Image {
+                        x: -drop.x;
+                        y: -drop.y;
+                        width: photo.width;
+                        height: photo.height;
+                        source: root.peek-image;
+                        image-fit: cover;
+                    }
+                }
+
+                // ripple ring running just ahead of the reveal, fading as it spreads
+                ring := Rectangle {
+                    property <length> r: root.peek-loaded ? photo.reach * 1.15 : 0px;
+                    animate r { duration: 900ms; easing: ease-out; }
+                    x: photo.width / 2 - self.r;
+                    y: photo.height / 2 - self.r;
+                    width: self.r * 2;
+                    height: self.r * 2;
+                    border-radius: self.r;
+                    border-width: 3px;
+                    border-color: Theme.cream-hi;
+                    opacity: root.peek-loaded && self.r > 0 ? max(0, 0.9 - self.r / (photo.reach * 1.15)) : 0;
+                    visible: self.opacity > 0.01;
+                }
+            }
+
+            Text {
+                x: 12px;
+                y: photo.y + photo.height + 6px;
+                width: parent.width - 24px;
+                height: 20px;
+                text: root.peek-info;
+                color: Theme.ink;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                x: parent.width - self.width - 12px;
+                y: photo.y + photo.height + 6px;
+                height: 20px;
+                text: "click to open";
+                font-family: Theme.serif;
+                font-italic: true;
+                font-size: 12px;
+                color: Theme.ink-soft;
+                vertical-alignment: center;
+            }
         }
     }
 
@@ -468,7 +988,7 @@ export component AppWindow inherits Window {
         }
 
         Rectangle {
-            background: #0b0b0ef0;
+            background: #1F1A14F2;
 
             TouchArea {
                 width: 100%;
@@ -512,7 +1032,7 @@ export component AppWindow inherits Window {
                         width: min(parent.width * 0.5, 420px);
                         height: 6px;
                         border-radius: 3px;
-                        background: #ffffff30;
+                        background: #F5EBD730;
                         opacity: root.preview-loading ? 1 : 0;
                         animate opacity { duration: Motion.normal; }
 
@@ -522,15 +1042,17 @@ export component AppWindow inherits Window {
                             animate width { duration: 120ms; }
                             height: 100%;
                             border-radius: 3px;
-                            background: #3daee9;
+                            background: Theme.sun;
                         }
                     }
                 }
 
                 if root.preview-credit != "": Text {
                     text: root.preview-credit;
-                    color: #b8b8c0;
-                    font-size: 12px;
+                    color: #D9C8AA;
+                    font-family: Theme.serif;
+                    font-italic: true;
+                    font-size: 13px;
                     horizontal-alignment: center;
                     overflow: elide;
                 }
@@ -541,30 +1063,30 @@ export component AppWindow inherits Window {
 
                     Text {
                         text: root.preview-info;
-                        color: #e6e6e6;
+                        color: Theme.cream;
                         vertical-alignment: center;
                     }
                     Rectangle { width: 12px; }
-                    Button {
+                    PaperButton {
                         text: root.preview-favorite ? "♥ Favorited" : "♡ Favorite";
                         clicked => { root.toggle-favorite(root.preview-id); }
                     }
-                    Button {
+                    PaperButton {
                         text: root.downloading ? "Downloading…" : root.preview-downloaded ? "✓ Downloaded" : "⤓ Download";
                         enabled: !root.downloading && !root.preview-downloaded;
                         clicked => { root.download-preview(); }
                     }
-                    Button {
+                    PaperButton {
                         text: "Open page ↗";
                         clicked => { root.open-in-browser(); }
                     }
-                    Button {
+                    PaperButton {
                         text: root.applying ? "Applying…" : "Set as wallpaper";
-                        primary: true;
+                        accent: true;
                         enabled: !root.applying;
                         clicked => { root.apply-preview(); }
                     }
-                    Button {
+                    PaperButton {
                         text: "Close";
                         clicked => { root.close-preview(); }
                     }
@@ -579,7 +1101,7 @@ export component AppWindow inherits Window {
         y: 0;
         width: root.width;
         height: root.height;
-        background: #00000090;
+        background: #2A21188C;
         opacity: root.settings-open ? 1 : 0;
         animate opacity { duration: Motion.normal; easing: ease-out; }
         visible: self.opacity > 0.01;
@@ -590,15 +1112,18 @@ export component AppWindow inherits Window {
             clicked => { root.close-settings(); }
         }
 
-        panel := Card {
-            width: min(parent.width - 32px, 760px);
+        Rectangle {
+            width: min(parent.width - 32px, 780px);
             height: parent.height - 40px;
             x: (parent.width - self.width) / 2;
             y: 20px + (root.settings-open ? 0px : 24px);
             animate y { duration: Motion.slow; easing: ease-out; }
-            background: Palette.background;
+            border-radius: 10px;
+            background: Theme.cream;
+            border-width: 1px;
+            border-color: Theme.line;
             drop-shadow-blur: 24px;
-            drop-shadow-color: #00000080;
+            drop-shadow-color: #00000070;
 
             TouchArea { } // keep clicks inside the panel from closing it
 
@@ -608,34 +1133,43 @@ export component AppWindow inherits Window {
 
                 HorizontalLayout {
                     spacing: 10px;
+                    Image {
+                        source: @image-url("logo.png");
+                        width: 34px;
+                        height: 34px;
+                    }
                     Text {
                         text: "Settings";
-                        font-size: 22px;
+                        font-family: Theme.serif;
+                        font-size: 24px;
                         font-weight: 700;
+                        color: Theme.ink;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
-                    Button {
-                        text: "Done";
-                        primary: true;
-                        clicked => { root.close-settings(); }
+                    VerticalLayout {
+                        alignment: center;
+                        PaperButton {
+                            text: "Done";
+                            primary: true;
+                            clicked => { root.close-settings(); }
+                        }
                     }
                 }
+
+                DashedRule { }
 
                 settings-scroll := ScrollView {
                     vertical-stretch: 1;
 
                     VerticalLayout {
                         width: settings-scroll.visible-width;
-                        padding-right: 10px;
+                        padding-right: 12px;
                         spacing: 12px;
 
                         SectionTitle { text: "Wallpaper sites"; }
-                        Text {
+                        Note {
                             text: "Switch on the sites you want. “All selected sites” in Browse searches every site that's on and ready. API keys are free and stay on this device.";
-                            wrap: word-wrap;
-                            font-size: 12px;
-                            opacity: 0.7;
                         }
 
                         for row[i] in root.source-rows: SourceCard {
@@ -661,34 +1195,39 @@ export component AppWindow inherits Window {
                                             alignment: start;
                                             Text {
                                                 text: "Reddit";
+                                                font-family: Theme.serif;
                                                 font-size: 15px;
-                                                font-weight: 600;
+                                                font-weight: 700;
+                                                color: Theme.ink;
                                             }
                                             Text {
                                                 text: root.reddit-status;
                                                 font-size: 12px;
                                                 vertical-alignment: center;
-                                                color: !root.reddit-enabled ? #8b8b96 : root.reddit-user != "" ? #3fb950 : #d29922;
+                                                color: !root.reddit-enabled ? Theme.muted : root.reddit-user != "" ? Theme.ok : Theme.sun;
                                             }
                                         }
-                                        Text {
+                                        Note {
                                             text: "Latest posts from subreddits you choose, using your own Reddit account. Free — no Reddit Premium needed.";
-                                            font-size: 12px;
-                                            opacity: 0.7;
-                                            wrap: word-wrap;
                                         }
                                     }
-                                    Switch {
-                                        checked: root.reddit-enabled;
-                                        toggled => { root.reddit-toggled(self.checked); }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        PaperSwitch {
+                                            checked: root.reddit-enabled;
+                                            toggled => { root.reddit-toggled(self.checked); }
+                                        }
                                     }
                                 }
 
                                 Text {
-                                    text: "One-time setup on this device: create a Reddit app of type “installed app” with redirect URI  http://127.0.0.1:65010/callback , paste its client ID here, then log in. Your password goes only to Reddit.";
-                                    font-size: 12px;
-                                    opacity: 0.7;
+                                    text: "NSFW: shows NSFW posts only if your Reddit account allows them.";
+                                    font-size: 11px;
+                                    color: Theme.muted;
                                     wrap: word-wrap;
+                                }
+                                Note {
+                                    text: "One-time setup on this device: create a Reddit app of type “installed app” with redirect URI  http://127.0.0.1:65010/callback , paste its client ID here, then log in. Your password goes only to Reddit.";
                                 }
                                 HorizontalLayout {
                                     spacing: 8px;
@@ -698,7 +1237,7 @@ export component AppWindow inherits Window {
                                         text: root.reddit-client-id;
                                         edited(text) => { root.reddit-client-id-edited(text); }
                                     }
-                                    Button {
+                                    PaperButton {
                                         text: "Create app ↗";
                                         clicked => { root.reddit-create-app(); }
                                     }
@@ -709,9 +1248,8 @@ export component AppWindow inherits Window {
                                     edited(text) => { root.reddit-subreddits-edited(text); }
                                 }
                                 HorizontalLayout {
-                                    spacing: 8px;
                                     alignment: end;
-                                    Button {
+                                    PaperButton {
                                         text: root.reddit-busy ? "Waiting for browser…" : root.reddit-user == "" ? "Log in with Reddit" : "Log out";
                                         primary: root.reddit-user == "";
                                         enabled: !root.reddit-busy && root.reddit-client-id != "";
@@ -727,7 +1265,38 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        Rectangle { height: 6px; }
+                        Rectangle { height: 4px; }
+                        DashedRule { }
+                        SectionTitle { text: "Content"; }
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        text: "Show NSFW results (18+)";
+                                        font-size: 14px;
+                                        color: Theme.ink;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        PaperSwitch {
+                                            checked: root.show-nsfw;
+                                            toggled => { root.nsfw-toggled(self.checked); }
+                                        }
+                                    }
+                                }
+                                Note {
+                                    text: "Off by default. Every site works without it. NSFW results only come from Wallhaven (needs your API key above) and Reddit (if your account allows it); the other sites are always safe-for-work. Auto-change always stays safe-for-work.";
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 4px; }
+                        DashedRule { }
                         SectionTitle { text: "Auto-change wallpaper"; }
                         Card {
                             VerticalLayout {
@@ -739,13 +1308,17 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: "Change the desktop wallpaper automatically";
                                         font-size: 14px;
+                                        color: Theme.ink;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
                                         wrap: word-wrap;
                                     }
-                                    Switch {
-                                        checked: root.auto-enabled;
-                                        toggled => { root.auto-toggled(self.checked); }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        PaperSwitch {
+                                            checked: root.auto-enabled;
+                                            toggled => { root.auto-toggled(self.checked); }
+                                        }
                                     }
                                 }
                                 HorizontalLayout {
@@ -758,6 +1331,7 @@ export component AppWindow inherits Window {
                                     }
                                     Text {
                                         text: "from";
+                                        color: Theme.ink;
                                         vertical-alignment: center;
                                     }
                                     ComboBox {
@@ -766,23 +1340,20 @@ export component AppWindow inherits Window {
                                         selected => { root.auto-changed(); }
                                     }
                                 }
-                                Text {
+                                Note {
                                     text: "Runs in the background (a systemd user timer), so it keeps going when FreePaper is closed and after restarts. Switching this off removes the timer.";
-                                    font-size: 12px;
-                                    opacity: 0.7;
-                                    wrap: word-wrap;
                                 }
                                 HorizontalLayout {
                                     spacing: 10px;
-                                    Button {
+                                    PaperButton {
                                         text: "Change now";
                                         clicked => { root.change-now(); }
                                     }
                                     Text {
                                         text: root.auto-status;
                                         font-size: 12px;
+                                        color: Theme.ink-soft;
                                         vertical-alignment: center;
-                                        opacity: 0.8;
                                         horizontal-stretch: 1;
                                         overflow: elide;
                                     }

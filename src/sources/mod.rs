@@ -78,7 +78,7 @@ impl SourceKind {
 
     pub fn about(self) -> &'static str {
         match self {
-            SourceKind::Wallhaven => "Huge wallpaper library — art, anime, photography. No key needed.",
+            SourceKind::Wallhaven => "Huge wallpaper library — art, anime, photography. Works without a key.",
             SourceKind::Unsplash => "High-quality free photography. Needs a free API key (Access Key).",
             SourceKind::Pexels => "Free stock photos. Needs a free API key.",
             SourceKind::Pixabay => "Free photos and illustrations (max 1280px via the free API). Needs a free API key.",
@@ -96,9 +96,24 @@ impl SourceKind {
         }
     }
 
+    /// A key field that isn't required (it unlocks extra content).
+    pub fn key_optional(self) -> bool {
+        self == SourceKind::Wallhaven
+    }
+
+    /// What it takes to see NSFW results here (shown on the source's settings card).
+    pub fn nsfw_note(self) -> &'static str {
+        match self {
+            SourceKind::Wallhaven => "NSFW: needs your free Wallhaven API key (wallhaven.cc → Settings → Account → API Key).",
+            SourceKind::Reddit => "NSFW: shows NSFW posts only if your Reddit account allows them.",
+            _ => "SFW only — this site doesn't offer NSFW content.",
+        }
+    }
+
     /// Where to get credentials.
     pub fn key_url(self) -> &'static str {
         match self {
+            SourceKind::Wallhaven => "https://wallhaven.cc/settings/account",
             SourceKind::Unsplash => "https://unsplash.com/oauth/applications",
             SourceKind::Pexels => "https://www.pexels.com/api/",
             SourceKind::Pixabay => "https://pixabay.com/api/docs/",
@@ -173,6 +188,8 @@ pub struct Query {
     pub page: u32,
     /// Source-specific paging state: Wallhaven's random seed, Reddit's `after`.
     pub cursor: Option<String>,
+    /// The user opted in to NSFW results (18+) in Settings.
+    pub nsfw: bool,
 }
 
 impl Default for Query {
@@ -184,6 +201,7 @@ impl Default for Query {
             min_resolution: None,
             page: 1,
             cursor: None,
+            nsfw: false,
         }
     }
 }
@@ -214,7 +232,7 @@ pub async fn search(kind: SourceKind, http: &reqwest::Client, creds: &Creds, q: 
     let key = || creds.key.as_deref().context("no API key — add one in Settings");
     let fut = async {
         match kind {
-            SourceKind::Wallhaven => wallhaven::search(http, q).await,
+            SourceKind::Wallhaven => wallhaven::search(http, creds.key.as_deref(), q).await,
             SourceKind::Unsplash => unsplash::search(http, key()?, q).await,
             SourceKind::Pexels => pexels::search(http, key()?, q).await,
             SourceKind::Pixabay => pixabay::search(http, key()?, q).await,

@@ -1,3 +1,5 @@
+<p align="center"><img src="ui/logo.png" width="140" alt="FreePaper logo"></p>
+
 # FreePaper
 
 Browse wallpaper sites, download wallpapers, and apply them to your KDE Plasma desktop in one click, or let FreePaper change them automatically.
@@ -10,7 +12,7 @@ Written in Rust with [Slint](https://slint.dev) (GPU-rendered via Skia). Network
 
   | Site | Needs |
   |---|---|
-  | Wallhaven | nothing |
+  | Wallhaven | nothing (optional API key unlocks NSFW) |
   | WallpapersCraft | nothing (pre-sized to your resolution; single-tag search) |
   | Bing daily | nothing (photo of the day, last ~2 weeks) |
   | Unsplash | free API key |
@@ -19,8 +21,11 @@ Written in Rust with [Slint](https://slint.dev) (GPU-rendered via Skia). Network
   | Reddit | your own Reddit login (see below) |
 
 - Pick which sites to use, and add API keys in **⚙ Settings**. Keys are stored only on your device.
-- A thumbnail grid with infinite scroll, sorting, a minimum-resolution filter, and Wallhaven categories.
+- A thumbnail grid with infinite scroll, sorting, a minimum-resolution filter, Wallhaven categories, and a choice of 2–6 wallpapers per row (or auto).
+- **Hover peek:** rest the pointer on a wallpaper to see it bigger. The sharp image spreads in from the centre like a water drop once it has loaded.
+- **⟳ Refresh** reloads the results. Favorites, Downloads and History can be sorted by New, Old, Hot (most often applied), Best (highest resolution), Random, or By site.
 - **Preview:** shows the thumbnail instantly, then cross-fades to the full image. Press Enter to set it as the wallpaper, F to favorite it, D to download it, Esc to close.
+- **NSFW is off by default.** Turn it on in Settings → Content. It only affects Wallhaven (with your own API key) and Reddit (if your account allows it); the other sites are always safe-for-work, and auto-change always stays safe-for-work.
 - **Download** wallpapers to `~/Pictures/FreePaper/`, with Favorites, Downloads and History tabs.
 - **Auto-change:** changes the wallpaper every 15 minutes to once a day, picking from your favorites, your downloads, or new wallpapers from your selected sites. It runs as a systemd user timer (`FreePaper --next`), so it keeps working when FreePaper is closed.
 - Sets the wallpaper on every monitor through Plasma's D-Bus scripting API, which works on Wayland.

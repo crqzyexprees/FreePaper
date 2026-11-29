@@ -1,5 +1,6 @@
 //! Wallhaven public API: https://wallhaven.cc/help/api
-//! No key needed for SFW content. Limit is 45 requests/minute.
+//! No key needed for SFW/sketchy content; NSFW needs the user's API key
+//! (wallhaven.cc → Settings → Account → API Key). Limit is 45 requests/minute.
 
 use anyhow::Result;
 use serde::Deserialize;
@@ -56,7 +57,16 @@ fn sorting_params(s: Sorting) -> (&'static str, Option<&'static str>) {
     }
 }
 
-pub fn build_url(q: &Query) -> Result<reqwest::Url> {
+/// Purity bits are sfw/sketchy/nsfw. NSFW only works with an API key.
+fn purity(q: &Query, has_key: bool) -> &'static str {
+    match (q.nsfw, has_key) {
+        (false, _) => "100",
+        (true, false) => "110",
+        (true, true) => "111",
+    }
+}
+
+pub fn build_url(q: &Query, key: Option<&str>) -> Result<reqwest::Url> {
     let [g, a, p] = q.categories;
     let cats = if g || a || p {
         format!("{}{}{}", g as u8, a as u8, p as u8)
@@ -68,7 +78,7 @@ pub fn build_url(q: &Query) -> Result<reqwest::Url> {
     let mut params: Vec<(&str, String)> = vec![
         ("q", q.text.trim().to_string()),
         ("categories", cats),
-        ("purity", "100".into()), // SFW only until there's an API-key setting
+        ("purity", purity(q, key.is_some()).into()),
         ("sorting", sorting.into()),
         ("order", "desc".into()),
         ("page", q.page.to_string()),
@@ -82,11 +92,14 @@ pub fn build_url(q: &Query) -> Result<reqwest::Url> {
     if let Some(seed) = &q.cursor {
         params.push(("seed", seed.clone()));
     }
+    if let Some(key) = key {
+        params.push(("apikey", key.to_string()));
+    }
     Ok(reqwest::Url::parse_with_params(API, &params)?)
 }
 
-pub async fn search(http: &reqwest::Client, q: &Query) -> Result<Page> {
-    let resp = http.get(build_url(q)?).send().await?;
+pub async fn search(http: &reqwest::Client, key: Option<&str>, q: &Query) -> Result<Page> {
+    let resp = http.get(build_url(q, key)?).send().await?;
     let resp: Resp = super::check(resp).await?.json().await?;
     Ok(Page {
         items: resp
@@ -124,8 +137,9 @@ mod tests {
             min_resolution: Some("2560x1440".into()),
             page: 3,
             cursor: None,
+            nsfw: false,
         };
-        let url = build_url(&q).unwrap().to_string();
+        let url = build_url(&q, None).unwrap().to_string();
         assert!(url.contains("q=neon+city"), "{url}");
         assert!(url.contains("categories=101"));
         assert!(url.contains("sorting=toplist"));
@@ -136,8 +150,18 @@ mod tests {
     }
 
     #[test]
+    fn nsfw_needs_key() {
+        let q = Query { nsfw: true, ..Query::default() };
+        assert!(build_url(&q, None).unwrap().to_string().contains("purity=110"));
+        let with_key = build_url(&q, Some("k")).unwrap().to_string();
+        assert!(with_key.contains("purity=111") && with_key.contains("apikey=k"));
+        let sfw = Query::default();
+        assert!(build_url(&sfw, Some("k")).unwrap().to_string().contains("purity=100"));
+    }
+
+    #[test]
     fn no_categories_means_all() {
         let q = Query { categories: [false; 3], ..Query::default() };
-        assert!(build_url(&q).unwrap().to_string().contains("categories=111"));
+        assert!(build_url(&q, None).unwrap().to_string().contains("categories=111"));
     }
 }

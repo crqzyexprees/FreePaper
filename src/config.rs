@@ -26,6 +26,12 @@ pub struct Config {
     pub reddit: RedditConfig,
     #[serde(default)]
     pub auto: AutoConfig,
+    /// Opt-in to NSFW results where a site supports it (18+).
+    #[serde(default)]
+    pub show_nsfw: bool,
+    /// Grid columns; 0 = fit to window width.
+    #[serde(default)]
+    pub columns: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

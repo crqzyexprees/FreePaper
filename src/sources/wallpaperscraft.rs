@@ -66,6 +66,7 @@ pub fn parse(html: &str, page: u32) -> Page {
             page_url: format!("{BASE}/wallpaper/{slug}"),
             full_url: format!("{IMAGES}/{slug}_{w}x{h}.jpg"),
             thumb_url: thumb.to_string(),
+            preview_url: format!("{IMAGES}/{slug}_1280x720.jpg"),
             width: w.parse().unwrap_or(0),
             height: h.parse().unwrap_or(0),
             ..Item::default()

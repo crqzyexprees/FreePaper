@@ -70,6 +70,7 @@ pub async fn search(http: &reqwest::Client, key: &str, q: &Query) -> Result<Page
                 page_url: p.url,
                 full_url,
                 thumb_url: format!("{}?auto=compress&cs=tinysrgb&fit=crop&w=480&h=270", p.src.original),
+                preview_url: format!("{}?auto=compress&cs=tinysrgb&w=1600", p.src.original),
                 width: w,
                 height: h,
                 credit: format!("Photo by {} on Pexels", p.photographer),

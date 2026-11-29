@@ -1,7 +1,7 @@
 //! Favorites and history in SQLite. Queries are sub-millisecond, so this lives
 //! on the UI thread; move it behind a worker if it ever grows heavier.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -119,6 +119,13 @@ impl Store {
         Ok(out)
     }
 
+    /// How many times each wallpaper has been applied.
+    pub fn apply_counts(&self) -> Result<HashMap<String, u32>> {
+        let mut stmt = self.conn.prepare("SELECT id, COUNT(*) FROM history GROUP BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     fn items(&self, sql: &str) -> Result<Vec<Item>> {
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -170,6 +177,16 @@ mod tests {
         s.add_download(&item("a"), &exists).unwrap(); // re-download doesn't duplicate
         let ids: Vec<_> = s.downloads().unwrap().into_iter().map(|i| i.id).collect();
         assert_eq!(ids, ["a"]);
+    }
+
+    #[test]
+    fn counts_applies() {
+        let s = Store::in_memory().unwrap();
+        for id in ["a", "b", "a"] {
+            s.add_history(&item(id)).unwrap();
+        }
+        let c = s.apply_counts().unwrap();
+        assert_eq!((c["a"], c["b"]), (2, 1));
     }
 
     #[test]

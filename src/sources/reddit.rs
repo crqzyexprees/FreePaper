@@ -315,11 +315,11 @@ fn is_image_url(url: &str) -> bool {
 
 /// One wallpaper per post: direct image posts and the first image of galleries.
 /// Skips NSFW, videos, link posts and portrait (phone) images.
-fn post_to_item(p: Post) -> Option<Item> {
-    if p.over_18 {
+fn post_to_item(p: Post, allow_nsfw: bool) -> Option<Item> {
+    if p.over_18 && !allow_nsfw {
         return None;
     }
-    let (full_url, width, height, thumb_url) = if p.is_gallery {
+    let (full_url, width, height, thumb_url, preview_url) = if p.is_gallery {
         let first = p.gallery_data.as_ref()?.items.first()?;
         let media = p.media_metadata.as_ref()?.get(&first.media_id)?;
         if media.status != "valid" {
@@ -327,7 +327,8 @@ fn post_to_item(p: Post) -> Option<Item> {
         }
         let s = media.s.as_ref()?;
         let thumb = media.p.iter().find(|r| r.x >= 400).or(media.p.last()).and_then(|r| r.u.clone());
-        (s.u.clone()?, s.x, s.y, thumb)
+        let medium = media.p.iter().rev().find(|r| r.x <= 1920).and_then(|r| r.u.clone());
+        (s.u.clone()?, s.x, s.y, thumb, medium)
     } else {
         if !is_image_url(&p.url) {
             return None;
@@ -335,7 +336,8 @@ fn post_to_item(p: Post) -> Option<Item> {
         let img = p.preview.as_ref().and_then(|pr| pr.images.first());
         let (w, h) = img.map(|i| (i.source.width, i.source.height)).unwrap_or((0, 0));
         let thumb = img.and_then(|i| i.resolutions.iter().find(|r| r.width >= 400).or(i.resolutions.last()).map(|r| r.url.clone()));
-        (p.url.clone(), w, h, thumb)
+        let medium = img.and_then(|i| i.resolutions.iter().rev().find(|r| r.width <= 1920).map(|r| r.url.clone()));
+        (p.url.clone(), w, h, thumb, medium)
     };
     if width > 0 && height > width {
         return None; // portrait — phone wallpaper
@@ -345,6 +347,7 @@ fn post_to_item(p: Post) -> Option<Item> {
         source: "reddit".into(),
         page_url: format!("https://www.reddit.com{}", p.permalink),
         thumb_url: thumb_url.unwrap_or_else(|| full_url.clone()),
+        preview_url: preview_url.unwrap_or_default(),
         full_url,
         width,
         height,
@@ -386,7 +389,7 @@ pub async fn search(http: &reqwest::Client, session: &Session, q: &Query) -> Res
     let url = reqwest::Url::parse_with_params(&base, &params)?;
     let resp = http.get(url).bearer_auth(token).header(USER_AGENT, UA).send().await?;
     let listing: Listing = super::check(resp).await?.json().await?;
-    let items = listing.data.children.into_iter().filter_map(|c| post_to_item(c.data)).collect();
+    let items = listing.data.children.into_iter().filter_map(|c| post_to_item(c.data, q.nsfw)).collect();
     Ok(Page {
         has_more: listing.data.after.is_some(),
         cursor: listing.data.after,
@@ -434,11 +437,12 @@ mod tests {
               "p":[{"u":"https://preview.redd.it/m1.png?w=640","x":640,"y":360}]}}}}
         ]}}"#;
         let listing: Listing = serde_json::from_str(json).unwrap();
-        let items: Vec<Item> = listing.data.children.into_iter().filter_map(|c| post_to_item(c.data)).collect();
+        let items: Vec<Item> = listing.data.children.into_iter().filter_map(|c| post_to_item(c.data, false)).collect();
         let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["reddit-a", "reddit-e"]);
         assert_eq!(items[0].thumb_url, "https://preview.redd.it/a.jpg?w=640");
         assert_eq!((items[0].width, items[0].height), (3840, 2160));
         assert_eq!(items[1].full_url, "https://preview.redd.it/m1.png?s=1");
+        assert_eq!(items[0].preview_url, "https://preview.redd.it/a.jpg?w=640");
     }
 }

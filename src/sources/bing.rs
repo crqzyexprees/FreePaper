@@ -40,6 +40,7 @@ pub async fn search(http: &reqwest::Client, q: &Query) -> Result<Page> {
             page_url: i.copyrightlink,
             full_url: format!("{BASE}{}_UHD.jpg", i.urlbase),
             thumb_url: format!("{BASE}{}_400x240.jpg", i.urlbase),
+            preview_url: format!("{BASE}{}_1920x1080.jpg", i.urlbase),
             width: 3840,
             height: 2160,
             category: i.title,

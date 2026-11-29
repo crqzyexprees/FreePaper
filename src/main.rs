@@ -124,6 +124,8 @@ struct State {
     downloaded: HashSet<String>,
     preview: Option<Item>,
     preview_generation: u64,
+    /// Bumped on every hover-peek start/stop; stale peek loads are dropped.
+    peek_generation: u64,
     applying: bool,
     downloading: bool,
     config: Config,
@@ -182,14 +184,54 @@ fn source_row(kind: SourceKind, cfg: &Config) -> SourceRow {
         about: kind.about().into(),
         enabled,
         needs_key: kind.auth() == Auth::ApiKey,
+        key_optional: kind.key_optional(),
+        nsfw_note: kind.nsfw_note().into(),
         key: cfg.keys.get(kind.id()).cloned().unwrap_or_default().into(),
         status: match (enabled, ready) {
             (false, _) => "Off",
+            (true, true) if kind.key_optional() && cfg.key(kind).is_some() => "● Ready · key added",
             (true, true) => "● Ready",
             (true, false) => "Needs an API key",
         }
         .into(),
         ready,
+    }
+}
+
+/// Sorting for Favorites / Downloads / History. Order matches the "Sort by" ComboBox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalSort {
+    /// Most recently added first (the order the store returns).
+    New,
+    Old,
+    /// Most often set as wallpaper.
+    Hot,
+    /// Highest resolution.
+    Best,
+    Random,
+    BySite,
+}
+
+impl LocalSort {
+    fn from_index(i: i32) -> Self {
+        use LocalSort::*;
+        [New, Old, Hot, Best, Random, BySite].get(i as usize).copied().unwrap_or(New)
+    }
+}
+
+/// `items` arrive newest-first; every sort is stable so ties stay newest-first.
+fn sort_local(items: &mut [Item], sort: LocalSort, apply_counts: &std::collections::HashMap<String, u32>) {
+    match sort {
+        LocalSort::New => {}
+        LocalSort::Old => items.reverse(),
+        LocalSort::Hot => items.sort_by_key(|i| std::cmp::Reverse(apply_counts.get(&i.id).copied().unwrap_or(0))),
+        LocalSort::Best => items.sort_by_key(|i| std::cmp::Reverse(i.width as u64 * i.height as u64)),
+        LocalSort::Random => {
+            for n in (1..items.len()).rev() {
+                items.swap(n, autochange::random_index(n + 1));
+            }
+        }
+        LocalSort::BySite => items.sort_by(|a, b| a.source.cmp(&b.source)),
     }
 }
 
@@ -328,6 +370,7 @@ impl App {
                 .map(String::from),
             page: 1,
             cursor: None,
+            nsfw: self.state.borrow().config.show_nsfw,
         };
         let was_other_view = {
             let mut guard = self.state.borrow_mut();
@@ -542,10 +585,13 @@ impl App {
             2 => (self.store.downloads(), "No downloads yet — open a wallpaper and click ⤓ Download.", "download"),
             _ => (self.store.history(), "Nothing applied yet.", "wallpaper applied"),
         };
-        let items = items.unwrap_or_else(|e| {
+        let mut items = items.unwrap_or_else(|e| {
             eprintln!("loading list: {e:#}");
             Vec::new()
         });
+        let sort = LocalSort::from_index(ui.get_local_sort_index());
+        let counts = if sort == LocalSort::Hot { self.store.apply_counts().unwrap_or_default() } else { Default::default() };
+        sort_local(&mut items, sort, &counts);
         let count = items.len();
         let generation = st.other.fill(items.clone(), &st.favorites);
         ui.set_tiles(ModelRc::from(st.other.model.clone()));
@@ -568,6 +614,7 @@ impl App {
 
     fn open_tile(self: &Rc<Self>, id: &str) {
         let Some(ui) = self.ui.upgrade() else { return };
+        self.peek(id, false, false);
         let (item, placeholder, generation, favorite, downloaded) = {
             let mut guard = self.state.borrow_mut();
             let st = &mut *guard;
@@ -628,6 +675,64 @@ impl App {
                 Err(e) => app.set_status(format!("Couldn't load full image: {e:#}")),
             }
             ui.set_preview_loading(false);
+        });
+    }
+
+    /// Hover peek: a bigger view of a tile. Shows the stretched thumbnail at once
+    /// (soft, like a blur) and reveals a medium-size image when it arrives.
+    fn peek(self: &Rc<Self>, id: &str, on: bool, show_left: bool) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let (item, thumb, generation) = {
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
+            st.peek_generation += 1;
+            if !on {
+                // a later hover may already have replaced this one
+                if ui.get_peek_id() == id {
+                    ui.set_peek_open(false);
+                }
+                return;
+            }
+            let listing = st.current();
+            let Some(idx) = listing.items.iter().position(|i| i.id == id) else { return };
+            let thumb = listing.model.row_data(idx).map(|t| t.thumb).unwrap_or_default();
+            (listing.items[idx].clone(), thumb, st.peek_generation)
+        };
+        ui.set_peek_id(id.into());
+        ui.set_peek_thumb(thumb);
+        ui.set_peek_image(Image::default());
+        ui.set_peek_loaded(false);
+        ui.set_peek_left(show_left);
+        ui.set_peek_info(item.info().into());
+        ui.set_peek_open(true);
+
+        let io = self.io.clone();
+        let fut = self.spawn_io(async move {
+            // Reuse the full image if the preview already fetched it.
+            let full = io.paths.previews.join(format!("{}.{}", item.id, url_ext(&item.full_url)));
+            let path = if tokio::fs::try_exists(&full).await.unwrap_or(false) {
+                full
+            } else {
+                let path = io.paths.previews.join(format!("{}-peek.{}", item.id, url_ext(item.peek_url())));
+                net::download(&io.http, item.peek_url(), &path, |_| {}).await?;
+                path
+            };
+            tokio::task::spawn_blocking(move || imaging::load_scaled(&path, 1600)).await?
+        });
+        let app = self.clone();
+        spawn_local(async move {
+            let result = fut.await;
+            if app.state.borrow().peek_generation != generation {
+                return; // pointer moved on
+            }
+            let Some(ui) = app.ui.upgrade() else { return };
+            match result {
+                Ok(buf) => {
+                    ui.set_peek_image(Image::from_rgb8(buf));
+                    ui.set_peek_loaded(true);
+                }
+                Err(e) => eprintln!("peek {}: {e:#}", ui.get_peek_id()),
+            }
         });
     }
 
@@ -799,6 +904,7 @@ impl App {
             ui.set_reddit_client_id(cfg.reddit.client_id.as_str().into());
             ui.set_reddit_subreddits(cfg.reddit.subreddits.as_str().into());
             ui.set_auto_enabled(cfg.auto.enabled);
+            ui.set_show_nsfw(cfg.show_nsfw);
             ui.set_auto_interval_index(
                 INTERVALS_MIN.iter().position(|&m| m == cfg.auto.interval_minutes).unwrap_or(2) as i32,
             );
@@ -948,7 +1054,10 @@ impl App {
         let (changed, sources_changed, auto_changed, config) = {
             let mut st = self.state.borrow_mut();
             let (before, now) = (&st.config_before, &st.config);
-            let sources_changed = before.enabled != now.enabled || before.keys != now.keys || before.reddit != now.reddit;
+            let sources_changed = before.enabled != now.enabled
+                || before.keys != now.keys
+                || before.reddit != now.reddit
+                || before.show_nsfw != now.show_nsfw;
             let auto_changed = before.auto != now.auto;
             let changed = before != now;
             st.reddit = st.config.reddit_session();
@@ -1079,6 +1188,10 @@ fn main() -> Result<()> {
     ui.set_tiles(ModelRc::from(browse.model.clone()));
     let settings_model = Rc::new(VecModel::<SourceRow>::default());
     ui.set_source_rows(ModelRc::from(settings_model.clone()));
+    ui.set_columns_index(match config.columns {
+        0 => 0,
+        n => n.clamp(2, 6) as i32 - 1,
+    });
 
     // Keep the timer pointing at this binary if auto-change is on.
     if config.auto.enabled {
@@ -1108,6 +1221,7 @@ fn main() -> Result<()> {
             downloaded,
             preview: None,
             preview_generation: 0,
+            peek_generation: 0,
             applying: false,
             downloading: false,
             reddit: config.reddit_session(),
@@ -1127,7 +1241,29 @@ fn main() -> Result<()> {
     on!(on_search, |a| a.search());
     on!(on_load_more, |a| a.load_more());
     on!(on_switch_view, |a, v| a.show_view(v));
+    on!(on_local_sort_changed, |a| {
+        let view = a.state.borrow().view;
+        if view != 0 {
+            a.show_view(view);
+        }
+    });
     on!(on_open_tile, |a, id| a.open_tile(&id));
+    on!(on_peek_tile, |a, id, on, left| a.peek(&id, on, left));
+    on!(on_columns_changed, |a| {
+        if let Some(ui) = a.ui.upgrade() {
+            a.state.borrow_mut().config.columns = match ui.get_columns_index() {
+                0 => 0,
+                i => i as u32 + 1,
+            };
+            a.save_config();
+        }
+    });
+    on!(on_nsfw_toggled, |a, on| {
+        a.state.borrow_mut().config.show_nsfw = on;
+        if let Some(ui) = a.ui.upgrade() {
+            ui.set_show_nsfw(on);
+        }
+    });
     on!(on_toggle_favorite, |a, id| a.toggle_favorite(&id));
     on!(on_apply_preview, |a| a.apply_preview());
     on!(on_download_preview, |a| a.download_preview());
@@ -1180,6 +1316,7 @@ fn main() -> Result<()> {
     app.refresh_source_choices();
     app.search();
 
+
     // Dev aid: `FREEPAPER_BENCH=1 SLINT_DEBUG_PERFORMANCE=refresh_full_speed,console cargo run`
     // scrolls continuously (pulling in new pages) so frame drops show in the FPS log.
     let _bench = std::env::var_os("FREEPAPER_BENCH").map(|_| {
@@ -1196,4 +1333,37 @@ fn main() -> Result<()> {
     ui.run()?;
     rt.shutdown_background();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, source: &str, w: u32) -> Item {
+        Item { id: id.into(), source: source.into(), width: w, height: w / 2, ..Item::default() }
+    }
+
+    fn ids(items: &[Item]) -> Vec<&str> {
+        items.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    #[test]
+    fn local_sorts() {
+        let base = vec![item("a", "pexels", 1920), item("b", "bing", 3840), item("c", "pexels", 2560)];
+        let counts = std::collections::HashMap::from([("c".to_string(), 5), ("a".to_string(), 1)]);
+        let sorted = |s| {
+            let mut v = base.clone();
+            sort_local(&mut v, s, &counts);
+            v
+        };
+        assert_eq!(ids(&sorted(LocalSort::New)), ["a", "b", "c"]);
+        assert_eq!(ids(&sorted(LocalSort::Old)), ["c", "b", "a"]);
+        assert_eq!(ids(&sorted(LocalSort::Hot)), ["c", "a", "b"]);
+        assert_eq!(ids(&sorted(LocalSort::Best)), ["b", "c", "a"]);
+        assert_eq!(ids(&sorted(LocalSort::BySite)), ["b", "a", "c"]);
+        let shuffled = sorted(LocalSort::Random);
+        let mut r = ids(&shuffled);
+        r.sort();
+        assert_eq!(r, ["a", "b", "c"]);
+    }
 }
