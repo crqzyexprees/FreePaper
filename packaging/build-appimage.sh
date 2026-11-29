@@ -23,12 +23,12 @@ cargo build --release --locked
 
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" \
-         "$APPDIR/usr/share/icons/hicolor/256x256/apps" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+         "$APPDIR/usr/share/icons/hicolor/256x256/apps" "$APPDIR/usr/share/icons/hicolor/512x512/apps"
 
 install -m755 target/release/FreePaper "$APPDIR/usr/bin/FreePaper"
 install -m644 packaging/FreePaper.desktop "$APPDIR/usr/share/applications/FreePaper.desktop"
 install -m644 packaging/FreePaper.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/FreePaper.png"
-install -m644 ui/icon.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/FreePaper.svg"
+install -m644 ui/logo.png "$APPDIR/usr/share/icons/hicolor/512x512/apps/FreePaper.png"
 
 # AppDir root entries required by the AppImage spec.
 cp packaging/FreePaper.desktop "$APPDIR/FreePaper.desktop"

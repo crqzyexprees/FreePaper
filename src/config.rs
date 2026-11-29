@@ -32,6 +32,13 @@ pub struct Config {
     /// Grid columns; 0 = fit to window width.
     #[serde(default)]
     pub columns: u32,
+    /// Theme id from `theme::THEMES`.
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+fn default_theme() -> String {
+    crate::theme::DEFAULT.to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

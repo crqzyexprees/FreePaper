@@ -22,6 +22,7 @@ mod paths;
 mod plasma;
 mod sources;
 mod store;
+mod theme;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -233,6 +234,12 @@ fn sort_local(items: &mut [Item], sort: LocalSort, apply_counts: &std::collectio
         }
         LocalSort::BySite => items.sort_by(|a, b| a.source.cmp(&b.source)),
     }
+}
+
+fn apply_theme(ui: &AppWindow, id: &str) {
+    let def = theme::get(id);
+    ui.global::<Theme>().set_look((def.look)());
+    ui.set_theme_index(theme::index_of(def.id) as i32);
 }
 
 fn spawn_local(fut: impl Future<Output = ()> + 'static) {
@@ -978,6 +985,14 @@ impl App {
         }
     }
 
+    fn set_theme(&self, id: &str) {
+        self.state.borrow_mut().config.theme = id.to_string();
+        if let Some(ui) = self.ui.upgrade() {
+            apply_theme(&ui, id);
+        }
+        self.save_config();
+    }
+
     fn save_config(&self) {
         let st = self.state.borrow();
         if let Err(e) = st.config.save(&self.io.paths.config) {
@@ -1188,6 +1203,10 @@ fn main() -> Result<()> {
     ui.set_tiles(ModelRc::from(browse.model.clone()));
     let settings_model = Rc::new(VecModel::<SourceRow>::default());
     ui.set_source_rows(ModelRc::from(settings_model.clone()));
+    ui.set_theme_names(ModelRc::new(VecModel::from(
+        theme::THEMES.iter().map(|t| SharedString::from(t.name)).collect::<Vec<_>>(),
+    )));
+    apply_theme(&ui, &config.theme);
     ui.set_columns_index(match config.columns {
         0 => 0,
         n => n.clamp(2, 6) as i32 - 1,
@@ -1258,6 +1277,16 @@ fn main() -> Result<()> {
             a.save_config();
         }
     });
+    on!(on_theme_selected, |a| {
+        if let Some(ui) = a.ui.upgrade() {
+            let id = theme::THEMES.get(ui.get_theme_index() as usize).map_or(theme::DEFAULT, |t| t.id);
+            a.set_theme(id);
+        }
+    });
+    on!(on_toggle_dark, |a| {
+        let pair = theme::get(&a.state.borrow().config.theme).pair;
+        a.set_theme(pair);
+    });
     on!(on_nsfw_toggled, |a, on| {
         a.state.borrow_mut().config.show_nsfw = on;
         if let Some(ui) = a.ui.upgrade() {
@@ -1315,6 +1344,7 @@ fn main() -> Result<()> {
 
     app.refresh_source_choices();
     app.search();
+
 
 
     // Dev aid: `FREEPAPER_BENCH=1 SLINT_DEBUG_PERFORMANCE=refresh_full_speed,console cargo run`

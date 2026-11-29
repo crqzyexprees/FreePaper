@@ -24,22 +24,75 @@ export struct SourceRow {
     nsfw-note: string,
 }
 
-global Theme {
-    out property <color> paper: #D9BE96;
-    out property <color> cream: #F5EBD7;
-    out property <color> cream-hi: #FBF5EA;
-    out property <color> line: #CDB48E;
-    out property <color> ink: #3B2A1A;
-    out property <color> ink-soft: #6E563B;
-    out property <color> muted: #8F7B62;
-    out property <color> forest: #3F5132;
-    out property <color> forest-hi: #506842;
-    out property <color> sage: #8C9A6B;
-    out property <color> sun: #C9642E;
-    out property <color> sun-hi: #DB7A42;
-    out property <color> ok: #4E6B3A;
-    out property <color> night: #1F1A14;
-    out property <string> serif: "Noto Serif";
+// Every colour/font/texture comes from the active look, set from Rust (src/theme.rs).
+export struct Look {
+    dark: bool,
+    bg: color,
+    surface: color,
+    surface-hi: color,
+    line: color,
+    text: color,
+    text-soft: color,
+    muted: color,
+    primary: color,
+    primary-hi: color,
+    on-primary: color,
+    accent: color,
+    accent-hi: color,
+    on-accent: color,
+    ok: color,
+    backdrop: color,
+    shadow: color,
+    placeholder: color,
+    switch-off: color,
+    disabled: color,
+    scrim: color,
+    heading-font: string,
+    body-font: string,
+    texture: int, // 0 paper, 1 metal, 2 stars, 3 grunge, 4 grid
+    texture-opacity: float,
+    radius: length,
+}
+
+export global Theme {
+    // defaults = Rustic Paper, so the first frame already looks right
+    in-out property <Look> look: {
+        dark: false,
+        bg: #D9BE96, surface: #F5EBD7, surface-hi: #FBF5EA, line: #CDB48E,
+        text: #3B2A1A, text-soft: #6E563B, muted: #8F7B62,
+        primary: #3F5132, primary-hi: #506842, on-primary: #FBF5EA,
+        accent: #C9642E, accent-hi: #DB7A42, on-accent: #FBF5EA,
+        ok: #4E6B3A, backdrop: #1F1A14F2, shadow: #3B2A1A40, placeholder: #D5BF9A,
+        switch-off: #CBB592, disabled: #DCCBAD, scrim: #2A21188C,
+        heading-font: "Noto Serif", body-font: "Noto Sans",
+        texture: 0, texture-opacity: 0.75, radius: 7px,
+    };
+    out property <bool> dark: look.dark;
+    out property <color> bg: look.bg;
+    out property <color> surface: look.surface;
+    out property <color> surface-hi: look.surface-hi;
+    out property <color> line: look.line;
+    out property <color> text: look.text;
+    out property <color> text-soft: look.text-soft;
+    out property <color> muted: look.muted;
+    out property <color> primary: look.primary;
+    out property <color> primary-hi: look.primary-hi;
+    out property <color> on-primary: look.on-primary;
+    out property <color> accent: look.accent;
+    out property <color> accent-hi: look.accent-hi;
+    out property <color> on-accent: look.on-accent;
+    out property <color> ok: look.ok;
+    out property <color> backdrop: look.backdrop;
+    out property <color> shadow: look.shadow;
+    out property <color> placeholder: look.placeholder;
+    out property <color> switch-off: look.switch-off;
+    out property <color> disabled: look.disabled;
+    out property <color> scrim: look.scrim;
+    out property <string> heading-font: look.heading-font;
+    out property <string> body-font: look.body-font;
+    out property <int> texture: look.texture;
+    out property <float> texture-opacity: look.texture-opacity;
+    out property <length> radius: look.radius;
 }
 
 // Shared motion so everything moves the same way.
@@ -60,7 +113,9 @@ component PaperButton {
     callback clicked();
 
     property <bool> filled: root.primary || root.selected || root.accent;
-    property <color> fill: root.accent ? (ta.has-hover ? Theme.sun-hi : Theme.sun) : (ta.has-hover ? Theme.forest-hi : Theme.forest);
+
+    horizontal-stretch: 0;
+    property <color> fill: root.accent ? (ta.has-hover ? Theme.accent-hi : Theme.accent) : (ta.has-hover ? Theme.primary-hi : Theme.primary);
 
     min-width: label.preferred-width + 28px;
     preferred-width: label.preferred-width + 28px;
@@ -72,8 +127,8 @@ component PaperButton {
         y: 2px;
         width: 100%;
         height: 100%;
-        border-radius: 7px;
-        background: #3B2A1A40;
+        border-radius: Theme.radius;
+        background: Theme.shadow;
     }
 
     Rectangle {
@@ -81,8 +136,8 @@ component PaperButton {
         animate y { duration: 60ms; }
         width: 100%;
         height: 100%;
-        border-radius: 7px;
-        background: !root.enabled ? #DCCBAD : root.filled ? root.fill : (ta.has-hover ? Theme.cream-hi : Theme.cream);
+        border-radius: Theme.radius;
+        background: !root.enabled ? Theme.disabled : root.filled ? root.fill : (ta.has-hover ? Theme.surface-hi : Theme.surface);
         animate background { duration: Motion.fast; }
         border-width: root.filled ? 0px : 1px;
         border-color: Theme.line;
@@ -91,7 +146,7 @@ component PaperButton {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             text: root.text;
-            color: !root.enabled ? Theme.muted : root.filled ? Theme.cream-hi : Theme.ink;
+            color: !root.enabled ? Theme.muted : root.filled ? (root.accent ? Theme.on-accent : Theme.on-primary) : Theme.text;
             font-size: 14px;
             font-weight: root.filled ? 600 : 500;
         }
@@ -115,10 +170,10 @@ component PaperSwitch {
         width: 100%;
         height: 100%;
         border-radius: 13px;
-        background: root.checked ? Theme.forest : #CBB592;
+        background: root.checked ? Theme.primary : Theme.switch-off;
         animate background { duration: Motion.normal; }
         border-width: 1px;
-        border-color: root.checked ? Theme.forest : Theme.line;
+        border-color: root.checked ? Theme.primary : Theme.line;
     }
 
     Rectangle {
@@ -128,7 +183,7 @@ component PaperSwitch {
         width: 20px;
         height: 20px;
         border-radius: 10px;
-        background: Theme.cream-hi;
+        background: Theme.surface-hi;
         drop-shadow-blur: 2px;
         drop-shadow-offset-y: 1px;
         drop-shadow-color: #00000040;
@@ -158,15 +213,15 @@ component PaperCheck {
                 height: 18px;
                 border-radius: 4px;
                 border-width: 1.5px;
-                border-color: root.checked ? Theme.forest : Theme.ink-soft;
-                background: root.checked ? Theme.forest : Theme.cream-hi;
+                border-color: root.checked ? Theme.primary : Theme.text-soft;
+                background: root.checked ? Theme.primary : Theme.surface-hi;
                 animate background { duration: Motion.fast; }
 
                 Text {
                     width: 100%;
                     height: 100%;
                     text: "✓";
-                    color: Theme.cream-hi;
+                    color: Theme.on-primary;
                     opacity: root.checked ? 1 : 0;
                     font-size: 13px;
                     font-weight: 700;
@@ -178,7 +233,7 @@ component PaperCheck {
 
         Text {
             text: root.text;
-            color: Theme.ink;
+            color: Theme.text;
             font-size: 14px;
             vertical-alignment: center;
         }
@@ -205,7 +260,7 @@ component PaperSpinner {
         viewbox-width: 34;
         viewbox-height: 34;
         commands: "M 17 3 A 14 14 0 1 1 3 17";
-        stroke: Theme.sun;
+        stroke: Theme.accent;
         stroke-width: 3px;
         stroke-line-cap: round;
         transform-rotation: mod(animation-tick() / 1ms, 1100) / 1100 * 360deg;
@@ -214,7 +269,7 @@ component PaperSpinner {
 
 // The dashed flight path from the logo, used as a divider.
 component DashedRule {
-    in property <color> color: Theme.ink-soft;
+    in property <color> color: Theme.text-soft;
     height: 2px;
 
     for i in floor(self.width / 14px): Rectangle {
@@ -235,7 +290,7 @@ component HeartButton inherits Rectangle {
     width: 32px;
     height: 32px;
     border-radius: 16px;
-    background: ta.has-hover ? Theme.cream-hi : #F5EBD7E6;
+    background: ta.has-hover ? Theme.surface-hi : Theme.surface;
     border-width: 1px;
     border-color: Theme.line;
     animate background { duration: Motion.fast; }
@@ -244,7 +299,7 @@ component HeartButton inherits Rectangle {
         width: 100%;
         height: 100%;
         text: root.on ? "♥" : "♡";
-        color: root.on ? Theme.sun : Theme.ink-soft;
+        color: root.on ? Theme.accent : Theme.text-soft;
         font-size: 17px;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -290,8 +345,8 @@ component TileCard {
         y: 4px;
         width: 100%;
         height: 100%;
-        border-radius: 5px;
-        background: #3B2A1A38;
+        border-radius: Theme.radius * 0.7;
+        background: Theme.shadow;
     }
 
     Rectangle {
@@ -299,20 +354,20 @@ component TileCard {
         animate y { duration: Motion.normal; easing: ease-out; }
         width: 100%;
         height: 100%;
-        border-radius: 5px;
-        background: Theme.cream;
+        border-radius: Theme.radius * 0.7;
+        background: Theme.surface;
         border-width: 1px;
-        border-color: #E2D2B4;
+        border-color: Theme.line;
 
         Rectangle {
             x: 7px;
             y: 7px;
             width: parent.width - 14px;
             height: parent.height - 14px;
-            border-radius: 3px;
+            border-radius: Theme.radius * 0.4;
             clip: true;
             // static placeholder until the thumbnail fades in
-            background: @linear-gradient(135deg, #DCC7A3 0%, #CDB48E 100%);
+            background: Theme.placeholder;
 
             Image {
                 width: 100%;
@@ -329,7 +384,7 @@ component TileCard {
                 y: parent.height - self.height;
                 width: 100%;
                 height: 30px;
-                background: @linear-gradient(0deg, #2A1E12C8 0%, #2A1E1200 100%);
+                background: @linear-gradient(0deg, #000000B4 0%, #00000000 100%);
                 opacity: root.hovered ? 1 : 0;
                 animate opacity { duration: Motion.normal; easing: ease-out; }
                 // fully transparent → not drawn at all (no offscreen layer per tile)
@@ -340,7 +395,7 @@ component TileCard {
                     width: parent.width - 20px;
                     height: 100%;
                     text: root.tile.label;
-                    color: Theme.cream-hi;
+                    color: #FFFFFF;
                     font-size: 12px;
                     vertical-alignment: center;
                     overflow: elide;
@@ -372,21 +427,21 @@ component TileCard {
 }
 
 component SectionTitle inherits Text {
-    font-family: Theme.serif;
+    font-family: Theme.heading-font;
     font-size: 17px;
     font-weight: 700;
-    color: Theme.ink;
+    color: Theme.text;
 }
 
 component Note inherits Text {
     font-size: 12px;
-    color: Theme.ink-soft;
+    color: Theme.text-soft;
     wrap: word-wrap;
 }
 
 component Card inherits Rectangle {
-    border-radius: 8px;
-    background: Theme.cream-hi;
+    border-radius: Theme.radius + 1px;
+    background: Theme.surface-hi;
     border-width: 1px;
     border-color: Theme.line;
 }
@@ -413,16 +468,16 @@ component SourceCard inherits Card {
                     alignment: start;
                     Text {
                         text: root.source.name;
-                        font-family: Theme.serif;
+                        font-family: Theme.heading-font;
                         font-size: 15px;
                         font-weight: 700;
-                        color: Theme.ink;
+                        color: Theme.text;
                     }
                     Text {
                         text: root.source.status;
                         font-size: 12px;
                         vertical-alignment: center;
-                        color: !root.source.enabled ? Theme.muted : root.source.ready ? Theme.ok : Theme.sun;
+                        color: !root.source.enabled ? Theme.muted : root.source.ready ? Theme.ok : Theme.accent;
                     }
                 }
                 Note { text: root.source.about; }
@@ -471,13 +526,24 @@ export component AppWindow inherits Window {
     preferred-height: 760px;
     min-width: 640px;
     min-height: 460px;
-    background: Theme.paper;
+    background: Theme.bg;
     default-font-size: 14px;
+    default-font-family: Theme.body-font;
 
-    // The theme is light kraft paper whatever the system scheme is.
+    // Fluent widgets (search field, menus) follow the theme's light/dark.
+    property <bool> dark: Theme.dark;
     init => {
-        Palette.color-scheme = ColorScheme.light;
+        Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light;
     }
+    changed dark => {
+        Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    // themes
+    in property <[string]> theme-names;
+    in-out property <int> theme-index;
+    callback theme-selected();
+    callback toggle-dark();
 
     // ---- state driven from Rust ----
     in property <[Tile]> tiles;
@@ -585,13 +651,18 @@ export component AppWindow inherits Window {
         }
     }
 
-    // crumpled kraft paper behind everything
+    // the theme's texture behind everything (kept subtle: felt more than seen)
     Image {
         x: 0;
         y: 0;
         width: root.width;
         height: root.height;
-        source: @image-url("paper.jpg");
+        opacity: Theme.texture-opacity;
+        source: Theme.texture == 1 ? @image-url("metal.jpg")
+            : Theme.texture == 2 ? @image-url("stars.png")
+            : Theme.texture == 3 ? @image-url("grunge.jpg")
+            : Theme.texture == 4 ? @image-url("grid.png")
+            : @image-url("paper.jpg");
         horizontal-tiling: repeat;
         vertical-tiling: repeat;
     }
@@ -611,10 +682,10 @@ export component AppWindow inherits Window {
             }
             Text {
                 text: "FreePaper";
-                font-family: Theme.serif;
+                font-family: Theme.heading-font;
                 font-size: 22px;
                 font-weight: 700;
-                color: Theme.ink;
+                color: Theme.text;
                 vertical-alignment: center;
             }
             Rectangle { width: 10px; }
@@ -675,6 +746,13 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 alignment: center;
                 PaperButton {
+                    text: Theme.dark ? "☀" : "☾";
+                    clicked => { root.toggle-dark(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PaperButton {
                     text: "⚙ Settings";
                     clicked => { root.open-settings(); }
                 }
@@ -727,8 +805,8 @@ export component AppWindow inherits Window {
             alignment: start;
             Text {
                 text: "Sort by";
-                font-family: Theme.serif;
-                color: Theme.ink;
+                font-family: Theme.heading-font;
+                color: Theme.text;
                 vertical-alignment: center;
             }
             ComboBox {
@@ -809,9 +887,9 @@ export component AppWindow inherits Window {
                         text: root.empty-text;
                         horizontal-alignment: center;
                         wrap: word-wrap;
-                        font-family: Theme.serif;
+                        font-family: Theme.heading-font;
                         font-size: 16px;
-                        color: Theme.ink-soft;
+                        color: Theme.text-soft;
                     }
                 }
             }
@@ -819,10 +897,10 @@ export component AppWindow inherits Window {
 
         Text {
             text: root.status;
-            font-family: Theme.serif;
+            font-family: Theme.heading-font;
             font-italic: true;
             font-size: 13px;
-            color: Theme.ink-soft;
+            color: Theme.text-soft;
             overflow: elide;
         }
     }
@@ -846,15 +924,15 @@ export component AppWindow inherits Window {
             y: 6px;
             width: 100%;
             height: 100%;
-            border-radius: 8px;
-            background: #3B2A1A55;
+            border-radius: Theme.radius + 1px;
+            background: Theme.shadow;
         }
 
         Rectangle {
             width: 100%;
             height: 100%;
-            border-radius: 8px;
-            background: Theme.cream;
+            border-radius: Theme.radius + 1px;
+            background: Theme.surface;
             border-width: 1px;
             border-color: Theme.line;
 
@@ -865,9 +943,9 @@ export component AppWindow inherits Window {
                 y: 8px;
                 width: parent.width - 16px;
                 height: (parent.width - 16px) * 9 / 16;
-                border-radius: 5px;
+                border-radius: Theme.radius * 0.7;
                 clip: true;
-                background: #CDB48E;
+                background: Theme.placeholder;
 
                 // 1) the small thumbnail stretched up: soft and blurry while we wait
                 Image {
@@ -877,7 +955,7 @@ export component AppWindow inherits Window {
                     image-fit: cover;
                 }
                 Rectangle {
-                    background: Theme.cream;
+                    background: Theme.surface;
                     opacity: root.peek-loaded ? 0 : 0.22;
                     animate opacity { duration: 500ms; }
                 }
@@ -891,7 +969,7 @@ export component AppWindow inherits Window {
                     y: (parent.height - self.height) / 2;
                     border-radius: self.width / 2;
                     border-width: 2px;
-                    border-color: Theme.cream-hi;
+                    border-color: Theme.surface-hi;
                     opacity: 1 - self.t;
                 }
 
@@ -926,7 +1004,7 @@ export component AppWindow inherits Window {
                     height: self.r * 2;
                     border-radius: self.r;
                     border-width: 3px;
-                    border-color: Theme.cream-hi;
+                    border-color: Theme.surface-hi;
                     opacity: root.peek-loaded && self.r > 0 ? max(0, 0.9 - self.r / (photo.reach * 1.15)) : 0;
                     visible: self.opacity > 0.01;
                 }
@@ -938,7 +1016,7 @@ export component AppWindow inherits Window {
                 width: parent.width - 24px;
                 height: 20px;
                 text: root.peek-info;
-                color: Theme.ink;
+                color: Theme.text;
                 font-size: 12px;
                 vertical-alignment: center;
                 overflow: elide;
@@ -948,10 +1026,10 @@ export component AppWindow inherits Window {
                 y: photo.y + photo.height + 6px;
                 height: 20px;
                 text: "click to open";
-                font-family: Theme.serif;
+                font-family: Theme.heading-font;
                 font-italic: true;
                 font-size: 12px;
-                color: Theme.ink-soft;
+                color: Theme.text-soft;
                 vertical-alignment: center;
             }
         }
@@ -988,7 +1066,7 @@ export component AppWindow inherits Window {
         }
 
         Rectangle {
-            background: #1F1A14F2;
+            background: Theme.backdrop;
 
             TouchArea {
                 width: 100%;
@@ -1042,7 +1120,7 @@ export component AppWindow inherits Window {
                             animate width { duration: 120ms; }
                             height: 100%;
                             border-radius: 3px;
-                            background: Theme.sun;
+                            background: Theme.accent;
                         }
                     }
                 }
@@ -1050,7 +1128,7 @@ export component AppWindow inherits Window {
                 if root.preview-credit != "": Text {
                     text: root.preview-credit;
                     color: #D9C8AA;
-                    font-family: Theme.serif;
+                    font-family: Theme.heading-font;
                     font-italic: true;
                     font-size: 13px;
                     horizontal-alignment: center;
@@ -1063,7 +1141,7 @@ export component AppWindow inherits Window {
 
                     Text {
                         text: root.preview-info;
-                        color: Theme.cream;
+                        color: #EEE8DD;
                         vertical-alignment: center;
                     }
                     Rectangle { width: 12px; }
@@ -1101,7 +1179,7 @@ export component AppWindow inherits Window {
         y: 0;
         width: root.width;
         height: root.height;
-        background: #2A21188C;
+        background: Theme.scrim;
         opacity: root.settings-open ? 1 : 0;
         animate opacity { duration: Motion.normal; easing: ease-out; }
         visible: self.opacity > 0.01;
@@ -1118,8 +1196,8 @@ export component AppWindow inherits Window {
             x: (parent.width - self.width) / 2;
             y: 20px + (root.settings-open ? 0px : 24px);
             animate y { duration: Motion.slow; easing: ease-out; }
-            border-radius: 10px;
-            background: Theme.cream;
+            border-radius: Theme.radius + 3px;
+            background: Theme.surface;
             border-width: 1px;
             border-color: Theme.line;
             drop-shadow-blur: 24px;
@@ -1140,10 +1218,10 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         text: "Settings";
-                        font-family: Theme.serif;
+                        font-family: Theme.heading-font;
                         font-size: 24px;
                         font-weight: 700;
-                        color: Theme.ink;
+                        color: Theme.text;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
@@ -1167,6 +1245,36 @@ export component AppWindow inherits Window {
                         padding-right: 12px;
                         spacing: 12px;
 
+                        SectionTitle { text: "Appearance"; }
+                        Card {
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    Text {
+                                        text: "Theme";
+                                        font-size: 14px;
+                                        color: Theme.text;
+                                    }
+                                    Note {
+                                        text: "Art-style looks for the whole app. ☾ / ☀ in the top bar switches between light and dark.";
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    ComboBox {
+                                        model: root.theme-names;
+                                        current-index <=> root.theme-index;
+                                        selected => { root.theme-selected(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 4px; }
+                        DashedRule { }
                         SectionTitle { text: "Wallpaper sites"; }
                         Note {
                             text: "Switch on the sites you want. “All selected sites” in Browse searches every site that's on and ready. API keys are free and stay on this device.";
@@ -1195,16 +1303,16 @@ export component AppWindow inherits Window {
                                             alignment: start;
                                             Text {
                                                 text: "Reddit";
-                                                font-family: Theme.serif;
+                                                font-family: Theme.heading-font;
                                                 font-size: 15px;
                                                 font-weight: 700;
-                                                color: Theme.ink;
+                                                color: Theme.text;
                                             }
                                             Text {
                                                 text: root.reddit-status;
                                                 font-size: 12px;
                                                 vertical-alignment: center;
-                                                color: !root.reddit-enabled ? Theme.muted : root.reddit-user != "" ? Theme.ok : Theme.sun;
+                                                color: !root.reddit-enabled ? Theme.muted : root.reddit-user != "" ? Theme.ok : Theme.accent;
                                             }
                                         }
                                         Note {
@@ -1277,7 +1385,7 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: "Show NSFW results (18+)";
                                         font-size: 14px;
-                                        color: Theme.ink;
+                                        color: Theme.text;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
                                     }
@@ -1308,7 +1416,7 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: "Change the desktop wallpaper automatically";
                                         font-size: 14px;
-                                        color: Theme.ink;
+                                        color: Theme.text;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
                                         wrap: word-wrap;
@@ -1331,7 +1439,7 @@ export component AppWindow inherits Window {
                                     }
                                     Text {
                                         text: "from";
-                                        color: Theme.ink;
+                                        color: Theme.text;
                                         vertical-alignment: center;
                                     }
                                     ComboBox {
@@ -1352,7 +1460,7 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: root.auto-status;
                                         font-size: 12px;
-                                        color: Theme.ink-soft;
+                                        color: Theme.text-soft;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
                                         overflow: elide;

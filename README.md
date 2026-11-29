@@ -22,6 +22,7 @@ Written in Rust with [Slint](https://slint.dev) (GPU-rendered via Skia). Network
 
 - Pick which sites to use, and add API keys in **⚙ Settings**. Keys are stored only on your device.
 - A thumbnail grid with infinite scroll, sorting, a minimum-resolution filter, Wallhaven categories, and a choice of 2–6 wallpapers per row (or auto).
+- **Themes:** Rustic Paper (default), Rustic Night (dark), and art-style looks: Steel Titan (mecha), Amber Void (deep space), Crimson Gothic (demon hunter), Neon Night (cyberpunk), Machine Wilds (primal frontier). Change it in ⚙ Settings → Appearance; ☾ / ☀ in the top bar switches between light and dark.
 - **Hover peek:** rest the pointer on a wallpaper to see it bigger. The sharp image spreads in from the centre like a water drop once it has loaded.
 - **⟳ Refresh** reloads the results. Favorites, Downloads and History can be sorted by New, Old, Hot (most often applied), Best (highest resolution), Random, or By site.
 - **Preview:** shows the thumbnail instantly, then cross-fades to the full image. Press Enter to set it as the wallpaper, F to favorite it, D to download it, Esc to close.

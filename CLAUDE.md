@@ -19,7 +19,7 @@ Rust + Slint (chosen over Python for responsiveness).
   - keyless: `wallhaven`, `wallpaperscraft` (scraped tag pages; robots.txt disallows /search; 1 s crawl delay), `bing`
   - API key: `unsplash` (must ping `download_location` on download), `pexels`, `pixabay` (free API max 1280px)
   - `reddit` — per-user OAuth "installed app" flow, redirect `http://127.0.0.1:65010/callback`, refresh token in config
-- UI theme: rustic kraft paper from the logo (`ui/logo.png`, tiled `ui/paper.jpg`); custom `PaperButton`/`PaperSwitch`/`PaperCheck`; light scheme forced. Hover peek = medium image (`Item::preview_url`) revealed with a circular "water drop" clip
+- UI themes: `src/theme.rs` table of `Look` structs pushed into the Slint `Theme` global (colors, fonts, radius, texture index 0–4 → `ui/{paper,metal,stars,grunge,grid}`); Fluent `Palette.color-scheme` follows `Theme.dark`. Generic art-style names only — no franchise names/assets. Custom `PaperButton`/`PaperSwitch`/`PaperCheck`. Hover peek = medium image (`Item::preview_url`) revealed with a circular "water drop" clip
 - NSFW: opt-in `show_nsfw` in config → `Query::nsfw`; Wallhaven purity 110 without key / 111 with key, Reddit `over_18` posts; auto-change always SFW
 - `src/config.rs` — `~/.config/FreePaper/config.json` (0600): enabled sites, API keys, Reddit login, auto-change
 - `src/autochange.rs` — pick + download + apply; installs/removes systemd user timer `FreePaper-autochange.timer` running `FreePaper --next`
