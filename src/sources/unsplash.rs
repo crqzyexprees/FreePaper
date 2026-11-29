@@ -73,6 +73,8 @@ pub async fn search(http: &reqwest::Client, key: &str, q: &Query) -> Result<Page
                 ("per_page", &per_page),
                 ("orientation", "landscape"),
                 ("order_by", order),
+                // Unsplash's stricter safety level unless the person opted in to NSFW
+                ("content_filter", if q.nsfw { "low" } else { "high" }),
             ],
         )?;
         let r: SearchResp = super::check(get(http, key, url).send().await?).await?.json().await?;
