@@ -45,7 +45,8 @@ pub async fn search(http: &reqwest::Client, key: &str, q: &Query) -> Result<Page
         ("q", text),
         ("image_type", "photo".into()),
         ("orientation", "horizontal".into()),
-        ("safesearch", "true".into()),
+        // off only when the person opted in to NSFW; Pixabay then also returns adult-flagged pictures
+        ("safesearch", (!q.nsfw).to_string()),
         ("order", order.into()),
         ("per_page", PER_PAGE.to_string()),
         ("page", q.page.to_string()),

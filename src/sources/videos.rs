@@ -170,7 +170,7 @@ pub async fn pixabay(http: &reqwest::Client, key: &str, q: &Query) -> Result<Pag
         &[
             ("key", key),
             ("q", text.as_str()),
-            ("safesearch", "true"),
+            ("safesearch", if q.nsfw { "false" } else { "true" }),
             ("order", order),
             ("per_page", "30"),
             ("page", &q.page.to_string()),
