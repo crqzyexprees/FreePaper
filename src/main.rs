@@ -51,6 +51,8 @@ const THUMB_SLOTS: usize = 8;
 /// Stop auto-paging a source after this many pages in a row added nothing
 /// (e.g. everything filtered out by the minimum resolution).
 const MAX_EMPTY_PAGES: u32 = 3;
+/// How long the first page to arrive waits for the other sources before showing.
+const MIX_WINDOW: Duration = Duration::from_millis(900);
 /// Thumbnails applied per tick, and the tick (≈ one frame at 120 Hz).
 const THUMBS_PER_TICK: usize = 3;
 const THUMB_DRIP_INTERVAL: Duration = Duration::from_millis(8);
@@ -140,6 +142,10 @@ struct State {
     /// A system tray exists, so closing the window hides instead of quitting.
     tray_available: bool,
     packs: packs_view::PacksState,
+    /// Result pages (one list per source page) waiting to be mixed into the grid,
+    /// and the search generation they belong to.
+    pending: Vec<Vec<Item>>,
+    pending_generation: u64,
     applying: bool,
     downloading: bool,
     config: Config,
@@ -266,6 +272,18 @@ async fn fetch(http: &reqwest::Client, url: &str, cache: std::path::PathBuf, pro
     Ok(cache)
 }
 
+/// Merge several lists so each one is spread evenly through the result: a short
+/// list is sprinkled across a long one, and every list keeps its own order.
+fn mix_evenly<T>(lists: Vec<Vec<T>>) -> Vec<T> {
+    let mut keyed: Vec<(f64, usize, T)> = Vec::new();
+    for (li, list) in lists.into_iter().enumerate() {
+        let len = list.len() as f64;
+        keyed.extend(list.into_iter().enumerate().map(|(i, item)| ((i as f64 + 0.5) / len, li, item)));
+    }
+    keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    keyed.into_iter().map(|(_, _, item)| item).collect()
+}
+
 fn spawn_local(fut: impl Future<Output = ()> + 'static) {
     slint::spawn_local(fut).expect("Slint event loop is available");
 }
@@ -280,6 +298,8 @@ struct ReadyThumb {
 struct App {
     thumb_queue: RefCell<std::collections::VecDeque<ReadyThumb>>,
     thumb_timer: slint::Timer,
+    /// Holds arriving pages briefly so sources can be mixed together.
+    mix_timer: slint::Timer,
     ui: slint::Weak<AppWindow>,
     io: Arc<Io>,
     store: store::Store,
@@ -488,14 +508,19 @@ impl App {
     }
 
     fn on_page(self: &Rc<Self>, generation: u64, idx: usize, result: Result<Page>) {
-        let (model, new_items, tiles, retry) = {
+        let (retry, all_in) = {
             let mut guard = self.state.borrow_mut();
             let st = &mut *guard;
             if st.browse.generation != generation {
                 return; // a newer search replaced this one
             }
+            if st.pending_generation != generation {
+                st.pending.clear();
+                st.pending_generation = generation;
+            }
             let min = st.query.as_ref().and_then(|q| q.min_resolution.as_deref()).and_then(parse_resolution);
-            let seen: HashSet<&str> = st.browse.items.iter().map(|i| i.id.as_str()).collect();
+            let seen: HashSet<&str> =
+                st.browse.items.iter().chain(st.pending.iter().flatten()).map(|i| i.id.as_str()).collect();
             let c = &mut st.cursors[idx];
             c.busy = false;
             let new_items: Vec<Item> = match result {
@@ -525,14 +550,20 @@ impl App {
             // and scrolling can't trigger another load, so fetch again ourselves.
             let retry = c.has_more && new_items.is_empty() && c.empty_pages < MAX_EMPTY_PAGES;
             drop(seen);
-            st.browse.items.extend(new_items.iter().cloned());
-            let tiles: Vec<Tile> = new_items.iter().map(|i| tile_for(i, st.favorites.contains(&i.id))).collect();
-            (st.browse.model.clone(), new_items, tiles, retry)
+            if !new_items.is_empty() {
+                st.pending.push(new_items);
+            }
+            (retry, !st.loading())
         };
-        for t in tiles {
-            model.push(t);
+        // Pages are held for a moment so the sources can be shuffled together
+        // instead of showing as one block per site. Slow sources aren't waited for.
+        if all_in {
+            self.mix_timer.stop();
+            self.flush_mixed();
+        } else if !self.mix_timer.running() {
+            let app = self.clone();
+            self.mix_timer.start(slint::TimerMode::SingleShot, MIX_WINDOW, move || app.flush_mixed());
         }
-        self.load_thumbs(ListKind::Browse, new_items, generation);
         if self.state.borrow().view == 0 {
             self.set_status(self.browse_status());
         }
@@ -540,6 +571,26 @@ impl App {
         if retry {
             self.fetch_more();
         }
+    }
+
+    /// Add the waiting pages to the grid, sources spread evenly through each other.
+    fn flush_mixed(self: &Rc<Self>) {
+        let (model, new_items, tiles, generation) = {
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
+            let lists = std::mem::take(&mut st.pending);
+            if st.pending_generation != st.browse.generation || lists.is_empty() {
+                return;
+            }
+            let new_items = mix_evenly(lists);
+            st.browse.items.extend(new_items.iter().cloned());
+            let tiles: Vec<Tile> = new_items.iter().map(|i| tile_for(i, st.favorites.contains(&i.id))).collect();
+            (st.browse.model.clone(), new_items, tiles, st.browse.generation)
+        };
+        for t in tiles {
+            model.push(t);
+        }
+        self.load_thumbs(ListKind::Browse, new_items, generation);
     }
 
     fn load_thumbs(self: &Rc<Self>, kind: ListKind, items: Vec<Item>, generation: u64) {
@@ -1298,6 +1349,7 @@ fn main() -> Result<()> {
     let app = Rc::new(App {
         thumb_queue: RefCell::default(),
         thumb_timer: slint::Timer::default(),
+        mix_timer: slint::Timer::default(),
         ui: ui.as_weak(),
         io,
         store,
@@ -1321,6 +1373,8 @@ fn main() -> Result<()> {
             rotation_choices: Vec::new(),
             tray_available,
             packs: Default::default(),
+            pending: Vec::new(),
+            pending_generation: 0,
             applying: false,
             downloading: false,
             reddit: config.reddit_session(),
@@ -1496,6 +1550,14 @@ mod tests {
 
     fn ids(items: &[Item]) -> Vec<&str> {
         items.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    #[test]
+    fn mixing_spreads_sources_and_keeps_their_order() {
+        let mixed = mix_evenly(vec![vec!["a1", "a2", "a3", "a4", "a5", "a6"], vec!["b1", "b2"], vec![], vec!["c1", "c2", "c3"]]);
+        assert_eq!(mixed, ["a1", "c1", "a2", "b1", "a3", "c2", "a4", "a5", "b2", "c3", "a6"]);
+        assert_eq!(mix_evenly(vec![vec![1, 2], vec![3, 4]]), [1, 3, 2, 4]);
+        assert!(mix_evenly::<u8>(Vec::new()).is_empty());
     }
 
     #[test]
