@@ -68,6 +68,7 @@ for (const d of desktops()) {{
     d.wallpaperPlugin = "{VIDEO_PLUGIN}";
     d.currentConfigGroup = ["Wallpaper", "{VIDEO_PLUGIN}", "General"];
     d.writeConfig("VideoUrls", videos);
+    d.writeConfig("MuteMode", 5); // 5 = always muted: a wallpaper shouldn't make sound
 }}"#
     )
 }
@@ -125,6 +126,7 @@ mod tests {
     #[test]
     fn video_script_embeds_playlist_json() {
         let s = video_script(Path::new("/home/u/a \"b\".mp4"));
+        assert!(s.contains(r#"d.writeConfig("MuteMode", 5);"#), "{s}");
         assert!(s.contains(VIDEO_PLUGIN));
         // a JSON list, encoded once more as a JS string literal
         assert!(s.contains(r#"[{\"enabled\":true,\"filename\":\"file:///home/u/a \\\"b\\\".mp4\"}]"#), "{s}");
