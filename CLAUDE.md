@@ -45,7 +45,7 @@ Rust + Slint (chosen over Python for responsiveness).
 - `FreePaper --next` — apply the next Rotation wallpaper headless; `FreePaper --tray` — start hidden in the tray
 
 ## Next
-- Animated: the plugin (v2.17.0) is installed on the dev machine and plays an mp4 set by our script; applying from inside the app by clicking is still untried. Fedora's ffmpeg has no H.264 encoder, so GIFs become mpeg4 (software decoding). Battery-aware pause is left to the plugin's own setting
+- Animated: the plugin (v2.17.0) is installed on the dev machine and plays an mp4 set by our script; applying from inside the app by clicking is still untried. GIFs are converted with libx264 → libopenh264 → libvpx-vp9 (asked for by name; ffmpeg's default for .mp4 here is mpeg4, which VAAPI can't decode). Battery-aware pause is left to the plugin's own setting
 - Packs: GNOME side untested; no list of installed packs or variant chooser yet
 - Wallpaper Engine files: import from a folder the person chooses (never Steam lookups); parked until such files exist
 - Sync between devices (parked)

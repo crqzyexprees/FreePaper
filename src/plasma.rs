@@ -79,18 +79,27 @@ async fn gif_to_mp4(gif: &Path) -> Result<PathBuf> {
         return Ok(mp4);
     }
     let tmp = gif.with_extension("gif.tmp.mp4");
-    let out = tokio::process::Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-i"])
-        .arg(gif)
+    // Formats the graphics chip can decode, best first; ffmpeg's own default for
+    // .mp4 can be old MPEG-4, which plays on the CPU only. `None` = that default.
+    let mut last_error = String::new();
+    for codec in [Some("libx264"), Some("libopenh264"), Some("libvpx-vp9"), None] {
+        let mut cmd = tokio::process::Command::new("ffmpeg");
+        cmd.args(["-y", "-loglevel", "error", "-i"]).arg(gif);
+        if let Some(codec) = codec {
+            cmd.args(["-c:v", codec]);
+        }
         // even dimensions + yuv420p so every player accepts it
-        .args(["-movflags", "+faststart", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"])
-        .arg(&tmp)
-        .output()
-        .await
-        .context("running ffmpeg (needed to use a GIF as a wallpaper)")?;
-    if !out.status.success() {
+        cmd.args(["-movflags", "+faststart", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]).arg(&tmp);
+        let out = cmd.output().await.context("running ffmpeg (needed to use a GIF as a wallpaper)")?;
+        if out.status.success() {
+            last_error.clear();
+            break;
+        }
+        last_error = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    }
+    if !last_error.is_empty() {
         let _ = tokio::fs::remove_file(&tmp).await;
-        bail!("ffmpeg couldn't convert the GIF: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("ffmpeg couldn't convert the GIF: {last_error}");
     }
     tokio::fs::rename(&tmp, &mp4).await?;
     Ok(mp4)
