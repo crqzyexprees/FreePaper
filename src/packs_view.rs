@@ -55,6 +55,8 @@ impl App {
             ui.set_tiles(ModelRc::from(st.other.model.clone()));
         }
         ui.set_view_title("Desktop packs".into());
+        ui.set_pack_risky(self.pack_kind().is_some_and(|(_, k)| k.runs_code()));
+        ui.set_pack_risk_ok(false);
         ui.set_current_collection(-1);
         ui.set_empty_text("No packs found — try another word, or another kind.".into());
         ui.set_scroll_y(0.0);
@@ -124,6 +126,10 @@ impl App {
     /// Install the pack in the Preview and make it the current look.
     pub(crate) fn pack_install(self: &Rc<Self>) {
         let Some((desktop, kind)) = self.pack_kind() else { return };
+        // packs that can run code are installed only after the person ticks the box
+        if kind.runs_code() && !self.ui.upgrade().is_some_and(|ui| ui.get_pack_risk_ok()) {
+            return self.set_status("Tick the box under the warning first.".to_string());
+        }
         let item = {
             let mut st = self.state.borrow_mut();
             if st.applying {
@@ -151,6 +157,7 @@ impl App {
             let result = fut.await;
             app.state.borrow_mut().applying = false;
             if let Some(ui) = app.ui.upgrade() {
+                ui.set_pack_risk_ok(false);
                 ui.set_applying(false);
             }
             match result {

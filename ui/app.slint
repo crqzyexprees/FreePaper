@@ -801,6 +801,10 @@ export component AppWindow inherits Window {
     in property <bool> pack-can-undo;
     callback pack-kind-changed();
     callback pack-undo();
+    // the chosen pack kind can run code; installing needs the box ticked
+    in property <bool> pack-risky;
+    in-out property <bool> pack-risk-ok;
+    callback show-local();
     // Your own sources (Settings → Advanced)
     in property <[CustomRow]> custom-sources;
     in-out property <string> custom-name;
@@ -1379,6 +1383,47 @@ export component AppWindow inherits Window {
                     overflow: elide;
                 }
 
+                if root.view == 5 && root.pack-risky: HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: min(root.width - 80px, 760px);
+                        background: Theme.surface;
+                        border-radius: Theme.radius;
+                        border-width: 2px;
+                        border-color: #E5484D;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 14px;
+                            Text {
+                                text: "⚠";
+                                color: #E5484D;
+                                font-size: 44px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: "This pack can run code on your computer";
+                                    color: Theme.text;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                }
+                                Text {
+                                    text: "Global themes are made by strangers and can include scripts. FreePaper does not write, check or control them. Install only from makers you trust — “Open page ↗” shows who made it and what people say.";
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                                PaperCheck {
+                                    text: "I understand — install it anyway";
+                                    checked <=> root.pack-risk-ok;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 HorizontalLayout {
                     spacing: 10px;
                     alignment: center;
@@ -1421,7 +1466,7 @@ export component AppWindow inherits Window {
                     PaperButton {
                         text: root.view == 5 ? (root.applying ? "Installing…" : "Install & apply") : root.applying ? "Applying…" : "Set as wallpaper";
                         accent: true;
-                        enabled: !root.applying;
+                        enabled: !root.applying && (root.view != 5 || !root.pack-risky || root.pack-risk-ok);
                         clicked => { root.apply-preview(); }
                     }
                     PaperButton {
@@ -1869,7 +1914,7 @@ export component AppWindow inherits Window {
             animate y { duration: Motion.normal; easing: ease-out; }
             width: min(parent.width - 24px, 330px);
             height: min(parent.height - self.top - 14px,
-                (root.packs-available ? 356px : 312px) + min(max(root.collections.length, 1), 6) * 44px
+                (root.packs-available ? 400px : 356px) + min(max(root.collections.length, 1), 6) * 44px
                     + (root.deleting-collection >= 0 ? 40px : 0px));
             border-radius: Theme.radius + 3px;
             background: Theme.surface;
@@ -1925,6 +1970,11 @@ export component AppWindow inherits Window {
                     text: "↺  History";
                     selected: root.view == 3;
                     clicked => { root.library-pick(3, -1); }
+                }
+                LibraryRow {
+                    text: "▣  On this computer";
+                    selected: root.view == 0 && root.source-labels[root.source-index] == "On this computer";
+                    clicked => { root.show-local(); }
                 }
                 if root.packs-available: LibraryRow {
                     text: "◈  Desktop packs";

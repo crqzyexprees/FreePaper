@@ -759,6 +759,7 @@ impl App {
         ui.set_preview_id(item.id.as_str().into());
         ui.set_preview_favorite(favorite);
         ui.set_preview_downloaded(downloaded);
+        ui.set_pack_risk_ok(false);
         ui.set_preview_open(true);
 
         // Decode no larger than the window needs — less to upload, no hitch.

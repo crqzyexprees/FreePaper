@@ -224,6 +224,22 @@ impl App {
         self.show_view(view);
     }
 
+    /// Library → "On this computer": Browse, showing only the installed wallpapers.
+    fn show_local(self: &Rc<Self>) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        ui.set_library_open(false);
+        let at = self.state.borrow().source_choices.iter().position(|c| *c == Some(crate::sources::SourceKind::Local));
+        let Some(at) = at else {
+            return self.set_status("“On this computer” is switched off — turn it on in Settings.".to_string());
+        };
+        if self.state.borrow().view != 0 {
+            self.show_view(0);
+        }
+        ui.set_query_text("".into());
+        ui.set_source_index(at as i32);
+        self.search();
+    }
+
     /// Re-show the current view if it is the given collection (its contents changed).
     fn reload_collection(self: &Rc<Self>, id: i64) {
         self.refresh_library();
@@ -605,6 +621,7 @@ pub fn wire(ui: &AppWindow, app: &Rc<App>) {
     }
     on!(on_open_library, |a| a.open_library());
     on!(on_library_pick, |a, view, collection| a.library_pick(view, collection));
+    on!(on_show_local, |a| a.show_local());
     on!(on_collection_create, |a, name| {
         a.collection_create(&name);
     });

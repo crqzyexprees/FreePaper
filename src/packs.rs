@@ -2,8 +2,10 @@
 //! GNOME Shell themes) from the KDE Store / GNOME-Look, which share one
 //! catalogue (the OCS API).
 //!
-//! Only kinds that are plain data are offered. Global Themes and widgets can
-//! carry scripts, so they are left to System Settings. Archives are checked
+//! Most kinds are plain data. Global Themes are the exception: they can carry
+//! code (splash and lock screens, layout scripts) written by strangers, so that
+//! kind is marked `runs_code` and the view asks before installing one. Widgets
+//! are left to System Settings. Archives are checked
 //! before unpacking, installed only under the person's home directory, and the
 //! previous setting is returned so an apply can be undone.
 
@@ -50,12 +52,16 @@ pub enum PackKind {
     Cursors,
     Gtk,
     Shell,
+    /// A whole look in one package. Can carry code — see `runs_code`.
+    GlobalTheme,
 }
 
 impl PackKind {
     pub fn for_desktop(d: Desktop) -> &'static [PackKind] {
         match d {
-            Desktop::Kde => &[PackKind::Colors, PackKind::PlasmaStyle, PackKind::Icons, PackKind::Cursors],
+            Desktop::Kde => {
+                &[PackKind::Colors, PackKind::PlasmaStyle, PackKind::Icons, PackKind::Cursors, PackKind::GlobalTheme]
+            }
             Desktop::Gnome => &[PackKind::Gtk, PackKind::Shell, PackKind::Icons, PackKind::Cursors],
         }
     }
@@ -68,6 +74,7 @@ impl PackKind {
             PackKind::Cursors => "cursors",
             PackKind::Gtk => "gtk",
             PackKind::Shell => "shell",
+            PackKind::GlobalTheme => "global-theme",
         }
     }
 
@@ -79,6 +86,7 @@ impl PackKind {
             PackKind::Cursors => "Cursors",
             PackKind::Gtk => "App theme (GTK)",
             PackKind::Shell => "Shell theme",
+            PackKind::GlobalTheme => "⚠ Global themes (can run code)",
         }
     }
 
@@ -91,6 +99,7 @@ impl PackKind {
             PackKind::Cursors => 107,
             PackKind::Gtk => 135,
             PackKind::Shell => 134,
+            PackKind::GlobalTheme => 722,
         }
     }
 
@@ -101,6 +110,7 @@ impl PackKind {
             PackKind::Colors => data.join("color-schemes"),
             PackKind::PlasmaStyle => data.join("plasma/desktoptheme"),
             PackKind::Icons | PackKind::Cursors => data.join("icons"),
+            PackKind::GlobalTheme => data.join("plasma/look-and-feel"),
             PackKind::Gtk | PackKind::Shell => dirs::home_dir().context("no home dir")?.join(".themes"),
         })
     }
@@ -114,7 +124,17 @@ impl PackKind {
             PackKind::Cursors => dir.join("cursors").is_dir(),
             PackKind::Gtk => dir.join("gtk-3.0").is_dir() || dir.join("gtk-4.0").is_dir(),
             PackKind::Shell => dir.join("gnome-shell").is_dir(),
+            PackKind::GlobalTheme => {
+                (dir.join("metadata.json").is_file() || dir.join("metadata.desktop").is_file())
+                    && dir.join("contents").is_dir()
+            }
         }
+    }
+
+    /// Packs of this kind can contain code that the desktop runs (written by
+    /// whoever uploaded the pack, checked by nobody). Ask before installing.
+    pub fn runs_code(self) -> bool {
+        self == PackKind::GlobalTheme
     }
 }
 
@@ -387,6 +407,8 @@ pub fn apply_command(desktop: Desktop, kind: PackKind, name: &str) -> (&'static 
         (Desktop::Kde, PackKind::PlasmaStyle) => ("plasma-apply-desktoptheme", vec![name.to_string()]),
         (Desktop::Kde, PackKind::Icons) => ("/usr/libexec/plasma-changeicons", vec![name.to_string()]),
         (Desktop::Kde, PackKind::Cursors) => ("plasma-apply-cursortheme", vec![name.to_string()]),
+        // no --resetLayout: panels and widgets stay as they are
+        (_, PackKind::GlobalTheme) => ("plasma-apply-lookandfeel", vec!["-a".to_string(), name.to_string()]),
         (_, PackKind::Icons) => gsettings("org.gnome.desktop.interface", "icon-theme"),
         (_, PackKind::Cursors) => gsettings("org.gnome.desktop.interface", "cursor-theme"),
         (_, PackKind::Shell) => gsettings("org.gnome.shell.extensions.user-theme", "name"),
@@ -410,6 +432,7 @@ pub async fn current(desktop: Desktop, kind: PackKind) -> Option<String> {
         (Desktop::Kde, PackKind::PlasmaStyle) => kde("plasmarc", "Theme", "name", "default").await,
         (Desktop::Kde, PackKind::Icons) => kde("kdeglobals", "Icons", "Theme", "breeze").await,
         (Desktop::Kde, PackKind::Cursors) => kde("kcminputrc", "Mouse", "cursorTheme", "breeze_cursors").await,
+        (_, PackKind::GlobalTheme) => kde("kdeglobals", "KDE", "LookAndFeelPackage", "org.kde.breeze.desktop").await,
         (_, PackKind::Icons) => gnome("org.gnome.desktop.interface", "icon-theme").await,
         (_, PackKind::Cursors) => gnome("org.gnome.desktop.interface", "cursor-theme").await,
         (_, PackKind::Shell) => gnome("org.gnome.shell.extensions.user-theme", "name").await,
@@ -537,12 +560,21 @@ mod tests {
     }
 
     /// Run with `XDG_DATA_HOME` pointing at a scratch folder: it really installs.
+    #[test]
+    fn global_themes_are_flagged_and_keep_the_layout() {
+        let kinds = PackKind::for_desktop(Desktop::Kde);
+        assert!(kinds.contains(&PackKind::GlobalTheme) && !PackKind::for_desktop(Desktop::Gnome).contains(&PackKind::GlobalTheme));
+        assert_eq!(kinds.iter().filter(|k| k.runs_code()).count(), 1);
+        let (cmd, args) = apply_command(Desktop::Kde, PackKind::GlobalTheme, "Sweet");
+        assert_eq!((cmd, args.as_slice()), ("plasma-apply-lookandfeel", ["-a".to_string(), "Sweet".to_string()].as_slice()));
+    }
+
     #[tokio::test]
     #[ignore = "downloads from the live KDE Store and installs into XDG_DATA_HOME"]
     async fn live_install() {
         let data = std::env::var("XDG_DATA_HOME").expect("set XDG_DATA_HOME to a scratch folder");
         let http = reqwest::Client::builder().user_agent("FreePaper").build().unwrap();
-        for kind in [PackKind::Colors, PackKind::Cursors, PackKind::PlasmaStyle] {
+        for kind in [PackKind::Colors, PackKind::Cursors, PackKind::PlasmaStyle, PackKind::GlobalTheme] {
             let page = search(&http, kind, "", 0).await.unwrap();
             let mut done = false;
             for item in page.items.iter().take(4) {
