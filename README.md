@@ -77,3 +77,7 @@ The AppImage runs on distros with the same or newer glibc as the build machine. 
 | Favorites, history, downloads index | `~/.local/share/FreePaper/FreePaper.db` |
 | Thumbnail and preview cache (safe to delete) | `~/.cache/FreePaper/` |
 | Downloaded / applied wallpapers | `~/Pictures/FreePaper/` |
+
+## License
+
+[MIT](LICENSE)

@@ -1,6 +1,7 @@
 [package]
 name = "FreePaper"
 version = "0.1.0"
+license = "MIT"
 edition = "2024"
 description = "Browse, download and apply wallpapers on KDE Plasma"
 
