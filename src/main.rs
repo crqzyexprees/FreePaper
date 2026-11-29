@@ -1,0 +1,1199 @@
+//! FreePaper: browse wallpaper sites and apply wallpapers on KDE Plasma.
+//!
+//! Threading model, which is what keeps the UI responsive:
+//! - The UI thread runs the Slint event loop and owns all UI state (`App`, `State`).
+//! - All network I/O, disk I/O, image decoding and D-Bus calls run on a tokio
+//!   runtime (`Io`). Decoding additionally goes through `spawn_blocking`.
+//! - The UI thread awaits that work with `slint::spawn_local`, so results land
+//!   back on the UI thread with no locking. Each list and the preview carry a
+//!   generation counter, so results from a superseded search are dropped.
+//!
+//! `FreePaper --next` runs headless (no window) and applies the next wallpaper;
+//! the auto-change systemd timer calls it.
+
+#![allow(non_snake_case)] // the crate is named "FreePaper"
+
+mod autochange;
+mod config;
+mod imaging;
+mod model;
+mod net;
+mod paths;
+mod plasma;
+mod sources;
+mod store;
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::future::Future;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
+
+use config::{Config, INTERVALS_MIN, Pool};
+use model::{Item, url_ext};
+use sources::{Auth, MIN_RESOLUTIONS, Page, Query, Sorting, SourceKind, parse_resolution, reddit};
+
+slint::include_modules!();
+
+/// Thumbnails are decoded no larger than this (most sources serve ~432–640px thumbs).
+const THUMB_MAX: u32 = 640;
+/// Concurrent thumbnail downloads.
+const THUMB_SLOTS: usize = 8;
+/// Stop auto-paging a source after this many pages in a row added nothing
+/// (e.g. everything filtered out by the minimum resolution).
+const MAX_EMPTY_PAGES: u32 = 3;
+/// Thumbnails applied per tick, and the tick (≈ one frame at 120 Hz).
+const THUMBS_PER_TICK: usize = 3;
+const THUMB_DRIP_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Open a URL in the default browser without blocking.
+pub fn open_url(url: &str) -> Result<()> {
+    let mut child = std::process::Command::new("xdg-open").arg(url).spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Everything background tasks need. `Send + Sync`, shared via `Arc`.
+struct Io {
+    http: reqwest::Client,
+    paths: paths::Paths,
+    thumb_slots: tokio::sync::Semaphore,
+    rt: tokio::runtime::Handle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    /// Search results; kept while you look at other tabs.
+    Browse,
+    /// Favorites / downloads / history; rebuilt each time the tab opens.
+    Other,
+}
+
+struct Listing {
+    model: Rc<VecModel<Tile>>,
+    items: Vec<Item>,
+    generation: u64,
+}
+
+impl Listing {
+    fn new() -> Self {
+        Listing { model: Rc::new(VecModel::default()), items: Vec::new(), generation: 0 }
+    }
+
+    /// Replace the contents. Returns the new generation.
+    fn fill(&mut self, items: Vec<Item>, favorites: &HashSet<String>) -> u64 {
+        self.generation += 1;
+        self.model
+            .set_vec(items.iter().map(|i| tile_for(i, favorites.contains(&i.id))).collect::<Vec<_>>());
+        self.items = items;
+        self.generation
+    }
+}
+
+/// Paging state for one source within the current search.
+struct Cursor {
+    kind: SourceKind,
+    page: u32,
+    cursor: Option<String>,
+    has_more: bool,
+    busy: bool,
+    count: usize,
+    total: Option<u64>,
+    empty_pages: u32,
+    error: Option<String>,
+}
+
+impl Cursor {
+    fn new(kind: SourceKind) -> Self {
+        Cursor { kind, page: 1, cursor: None, has_more: true, busy: false, count: 0, total: None, empty_pages: 0, error: None }
+    }
+}
+
+struct State {
+    view: i32,
+    browse: Listing,
+    other: Listing,
+    browse_scroll: f32,
+    query: Option<Query>,
+    cursors: Vec<Cursor>,
+    favorites: HashSet<String>,
+    downloaded: HashSet<String>,
+    preview: Option<Item>,
+    preview_generation: u64,
+    applying: bool,
+    downloading: bool,
+    config: Config,
+    /// Config as it was when Settings opened, to see what changed on close.
+    config_before: Config,
+    reddit: Option<reddit::Session>,
+    /// Source ComboBox index → source (None = all selected sites).
+    source_choices: Vec<Option<SourceKind>>,
+    /// Settings card index → source (Reddit has its own card).
+    settings_rows: Vec<SourceKind>,
+}
+
+impl State {
+    fn listing(&self, kind: ListKind) -> &Listing {
+        match kind {
+            ListKind::Browse => &self.browse,
+            ListKind::Other => &self.other,
+        }
+    }
+
+    fn current(&self) -> &Listing {
+        self.listing(if self.view == 0 { ListKind::Browse } else { ListKind::Other })
+    }
+
+    fn loading(&self) -> bool {
+        self.cursors.iter().any(|c| c.busy)
+    }
+
+    fn find_item(&self, id: &str) -> Option<Item> {
+        self.browse
+            .items
+            .iter()
+            .chain(&self.other.items)
+            .chain(&self.preview)
+            .find(|i| i.id == id)
+            .cloned()
+    }
+}
+
+fn tile_for(item: &Item, favorite: bool) -> Tile {
+    Tile {
+        id: item.id.as_str().into(),
+        thumb: Image::default(),
+        loaded: false,
+        label: item.label().into(),
+        favorite,
+    }
+}
+
+fn source_row(kind: SourceKind, cfg: &Config) -> SourceRow {
+    let enabled = cfg.is_enabled(kind);
+    let ready = cfg.is_ready(kind);
+    SourceRow {
+        id: kind.id().into(),
+        name: kind.name().into(),
+        about: kind.about().into(),
+        enabled,
+        needs_key: kind.auth() == Auth::ApiKey,
+        key: cfg.keys.get(kind.id()).cloned().unwrap_or_default().into(),
+        status: match (enabled, ready) {
+            (false, _) => "Off",
+            (true, true) => "● Ready",
+            (true, false) => "Needs an API key",
+        }
+        .into(),
+        ready,
+    }
+}
+
+fn spawn_local(fut: impl Future<Output = ()> + 'static) {
+    slint::spawn_local(fut).expect("Slint event loop is available");
+}
+
+struct ReadyThumb {
+    kind: ListKind,
+    generation: u64,
+    id: String,
+    result: Result<slint::SharedPixelBuffer<slint::Rgb8Pixel>>,
+}
+
+struct App {
+    thumb_queue: RefCell<std::collections::VecDeque<ReadyThumb>>,
+    thumb_timer: slint::Timer,
+    ui: slint::Weak<AppWindow>,
+    io: Arc<Io>,
+    store: store::Store,
+    state: RefCell<State>,
+    settings_model: Rc<VecModel<SourceRow>>,
+}
+
+impl App {
+    /// Run `fut` on the I/O runtime; the returned future can be awaited on the UI thread.
+    fn spawn_io<T: Send + 'static>(
+        &self,
+        fut: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> impl Future<Output = Result<T>> + 'static {
+        let handle = self.io.rt.spawn(fut);
+        async move { handle.await? }
+    }
+
+    fn set_status(&self, text: impl Into<SharedString>) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_status(text.into());
+        }
+    }
+
+    fn sync_busy(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            let st = self.state.borrow();
+            ui.set_busy(st.view == 0 && st.loading());
+        }
+    }
+
+    fn browse_status(&self) -> String {
+        let st = self.state.borrow();
+        let mut parts = Vec::new();
+        if !st.browse.items.is_empty() {
+            match st.cursors.as_slice() {
+                [c] if c.total.is_some() => {
+                    parts.push(format!("showing {} of {} on {}", st.browse.items.len(), c.total.unwrap_or(0), c.kind.name()))
+                }
+                _ => parts.push(format!("{} wallpapers", st.browse.items.len())),
+            }
+        }
+        if st.cursors.len() > 1 {
+            for c in st.cursors.iter().filter(|c| c.count > 0) {
+                parts.push(format!("{} {}", c.kind.name(), c.count));
+            }
+        }
+        if st.loading() {
+            let names: Vec<&str> = st.cursors.iter().filter(|c| c.busy).map(|c| c.kind.name()).collect();
+            parts.push(format!("loading {}…", names.join(", ")));
+        }
+        for c in &st.cursors {
+            if let Some(err) = &c.error {
+                parts.push(format!("⚠ {}: {err}", c.kind.name()));
+            }
+        }
+        parts.join("  ·  ")
+    }
+
+    // ---- sources & searching ----
+
+    fn refresh_source_choices(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let mut st = self.state.borrow_mut();
+        let current = st.source_choices.get(ui.get_source_index() as usize).copied().flatten();
+        let mut choices = vec![None];
+        let mut labels: Vec<SharedString> = vec!["All selected sites".into()];
+        for kind in SourceKind::ALL {
+            if st.config.is_enabled(kind) {
+                choices.push(Some(kind));
+                labels.push(if st.config.is_ready(kind) {
+                    kind.name().into()
+                } else {
+                    format!("{} (needs setup)", kind.name()).into()
+                });
+            }
+        }
+        let idx = choices.iter().position(|c| *c == current).unwrap_or(0);
+        st.source_choices = choices;
+        ui.set_source_labels(ModelRc::new(VecModel::from(labels)));
+        ui.set_source_index(idx as i32);
+    }
+
+    fn search(self: &Rc<Self>) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let text = ui.get_query_text().trim().to_string();
+        let choice = self.state.borrow().source_choices.get(ui.get_source_index() as usize).copied().flatten();
+
+        let kinds: Vec<SourceKind> = {
+            let st = self.state.borrow();
+            match choice {
+                Some(kind) if !st.config.is_ready(kind) => {
+                    drop(st);
+                    self.set_status(format!("{} needs setup first — add it in Settings", kind.name()));
+                    self.open_settings();
+                    return;
+                }
+                Some(kind) => vec![kind],
+                None => st
+                    .config
+                    .active_sources()
+                    .into_iter()
+                    .filter(|k| k.uses_query() || text.is_empty())
+                    .collect(),
+            }
+        };
+        ui.set_show_categories(match choice {
+            Some(k) => k.has_categories(),
+            None => kinds.contains(&SourceKind::Wallhaven),
+        });
+
+        let query = Query {
+            text,
+            sorting: Sorting::from_index(ui.get_sorting_index()),
+            categories: [ui.get_cat_general(), ui.get_cat_anime(), ui.get_cat_people()],
+            min_resolution: MIN_RESOLUTIONS
+                .get(ui.get_min_res_index() as usize)
+                .copied()
+                .flatten()
+                .map(String::from),
+            page: 1,
+            cursor: None,
+        };
+        let was_other_view = {
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
+            st.browse.fill(Vec::new(), &st.favorites);
+            st.query = Some(query);
+            st.cursors = kinds.iter().map(|&k| Cursor::new(k)).collect();
+            st.browse_scroll = 0.0;
+            st.view != 0
+        };
+        if was_other_view {
+            self.show_view(0);
+        }
+        ui.set_scroll_y(0.0);
+        ui.set_empty_text(if kinds.is_empty() {
+            "No sites are switched on and ready — open ⚙ Settings to choose sites or add API keys.".into()
+        } else {
+            "No wallpapers found — try a different search, source, or resolution.".into()
+        });
+        if kinds.is_empty() {
+            self.set_status("");
+            self.sync_busy();
+            return;
+        }
+        self.fetch_more();
+    }
+
+    fn load_more(self: &Rc<Self>) {
+        let ok = {
+            let st = self.state.borrow();
+            st.view == 0 && !st.loading() && st.cursors.iter().any(|c| c.has_more)
+        };
+        if ok {
+            self.fetch_more();
+        }
+    }
+
+    /// Request the next page from every source that has more.
+    fn fetch_more(self: &Rc<Self>) {
+        let (jobs, generation) = {
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
+            let Some(base) = st.query.clone() else { return };
+            let mut jobs = Vec::new();
+            for (idx, c) in st.cursors.iter_mut().enumerate() {
+                if c.has_more && !c.busy {
+                    c.busy = true;
+                    let mut q = base.clone();
+                    q.page = c.page;
+                    q.cursor = c.cursor.clone();
+                    jobs.push((idx, c.kind, q, st.config.creds(c.kind, st.reddit.as_ref())));
+                }
+            }
+            (jobs, st.browse.generation)
+        };
+        if jobs.is_empty() {
+            return;
+        }
+        self.sync_busy();
+        self.set_status(self.browse_status());
+
+        for (idx, kind, query, creds) in jobs {
+            let io = self.io.clone();
+            let fut = self.spawn_io(async move { sources::search(kind, &io.http, &creds, &query).await });
+            let app = self.clone();
+            spawn_local(async move {
+                let result = fut.await;
+                app.on_page(generation, idx, result);
+            });
+        }
+    }
+
+    fn on_page(self: &Rc<Self>, generation: u64, idx: usize, result: Result<Page>) {
+        let (model, new_items, tiles, retry) = {
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
+            if st.browse.generation != generation {
+                return; // a newer search replaced this one
+            }
+            let min = st.query.as_ref().and_then(|q| q.min_resolution.as_deref()).and_then(parse_resolution);
+            let seen: HashSet<&str> = st.browse.items.iter().map(|i| i.id.as_str()).collect();
+            let c = &mut st.cursors[idx];
+            c.busy = false;
+            let new_items: Vec<Item> = match result {
+                Ok(page) => {
+                    c.page += 1;
+                    c.cursor = page.cursor;
+                    c.has_more = page.has_more && !page.items.is_empty();
+                    c.total = page.total.or(c.total);
+                    page.items
+                        .into_iter()
+                        .filter(|i| !seen.contains(i.id.as_str()))
+                        .filter(|i| match min {
+                            Some((w, h)) if i.width > 0 => i.width >= w && i.height >= h,
+                            _ => true,
+                        })
+                        .collect()
+                }
+                Err(e) => {
+                    c.has_more = false;
+                    c.error = Some(format!("{e:#}"));
+                    Vec::new()
+                }
+            };
+            c.count += new_items.len();
+            c.empty_pages = if new_items.is_empty() { c.empty_pages + 1 } else { 0 };
+            // If a page added nothing (all filtered/duplicates), the grid won't grow
+            // and scrolling can't trigger another load, so fetch again ourselves.
+            let retry = c.has_more && new_items.is_empty() && c.empty_pages < MAX_EMPTY_PAGES;
+            drop(seen);
+            st.browse.items.extend(new_items.iter().cloned());
+            let tiles: Vec<Tile> = new_items.iter().map(|i| tile_for(i, st.favorites.contains(&i.id))).collect();
+            (st.browse.model.clone(), new_items, tiles, retry)
+        };
+        for t in tiles {
+            model.push(t);
+        }
+        self.load_thumbs(ListKind::Browse, new_items, generation);
+        if self.state.borrow().view == 0 {
+            self.set_status(self.browse_status());
+        }
+        self.sync_busy();
+        if retry {
+            self.fetch_more();
+        }
+    }
+
+    fn load_thumbs(self: &Rc<Self>, kind: ListKind, items: Vec<Item>, generation: u64) {
+        for item in items {
+            let id = item.id.clone();
+            let io = self.io.clone();
+            let fut = self.spawn_io(async move {
+                let path = io.paths.thumbs.join(format!("{}.{}", item.id, url_ext(&item.thumb_url)));
+                {
+                    let _slot = io.thumb_slots.acquire().await?;
+                    net::download(&io.http, &item.thumb_url, &path, |_| {}).await?;
+                }
+                tokio::task::spawn_blocking(move || imaging::load_scaled(&path, THUMB_MAX)).await?
+            });
+            let app = self.clone();
+            spawn_local(async move {
+                let result = fut.await;
+                app.thumb_queue.borrow_mut().push_back(ReadyThumb { kind, generation, id, result });
+                app.start_thumb_drip();
+            });
+        }
+    }
+
+    /// Hand finished thumbnails to the grid a few per frame. Applying a whole page
+    /// at once means dozens of texture uploads in one frame, which shows as a stutter.
+    fn start_thumb_drip(self: &Rc<Self>) {
+        if self.thumb_timer.running() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.thumb_timer.start(slint::TimerMode::Repeated, THUMB_DRIP_INTERVAL, move || {
+            let Some(app) = weak.upgrade() else { return };
+            for _ in 0..THUMBS_PER_TICK {
+                let Some(ready) = app.thumb_queue.borrow_mut().pop_front() else {
+                    app.thumb_timer.stop();
+                    return;
+                };
+                app.apply_thumb(ready);
+            }
+        });
+    }
+
+    fn apply_thumb(&self, ready: ReadyThumb) {
+        let (model, idx) = {
+            let st = self.state.borrow();
+            let listing = st.listing(ready.kind);
+            if listing.generation != ready.generation {
+                return;
+            }
+            let Some(idx) = listing.items.iter().position(|i| i.id == ready.id) else { return };
+            (listing.model.clone(), idx)
+        };
+        if let Some(mut tile) = model.row_data(idx) {
+            match ready.result {
+                Ok(buf) => tile.thumb = Image::from_rgb8(buf),
+                Err(e) => eprintln!("thumbnail {}: {e:#}", ready.id),
+            }
+            tile.loaded = true; // fade in (or reveal the placeholder) either way
+            model.set_row_data(idx, tile);
+        }
+    }
+
+    // ---- tabs ----
+
+    fn show_view(self: &Rc<Self>, view: i32) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let mut guard = self.state.borrow_mut();
+        let st = &mut *guard;
+        if st.view == 0 && view != 0 {
+            st.browse_scroll = ui.get_scroll_y();
+        }
+        st.view = view;
+        ui.set_view(view);
+
+        if view == 0 {
+            ui.set_tiles(ModelRc::from(st.browse.model.clone()));
+            ui.set_empty_text("No wallpapers found — try a different search, source, or resolution.".into());
+            ui.set_scroll_y(st.browse_scroll);
+            drop(guard);
+            self.set_status(self.browse_status());
+            self.sync_busy();
+            return;
+        }
+
+        let (items, empty, noun) = match view {
+            1 => (self.store.favorites(), "No favorites yet — click ♡ on any wallpaper.", "favorite"),
+            2 => (self.store.downloads(), "No downloads yet — open a wallpaper and click ⤓ Download.", "download"),
+            _ => (self.store.history(), "Nothing applied yet.", "wallpaper applied"),
+        };
+        let items = items.unwrap_or_else(|e| {
+            eprintln!("loading list: {e:#}");
+            Vec::new()
+        });
+        let count = items.len();
+        let generation = st.other.fill(items.clone(), &st.favorites);
+        ui.set_tiles(ModelRc::from(st.other.model.clone()));
+        ui.set_empty_text(empty.into());
+        ui.set_scroll_y(0.0);
+        drop(guard);
+
+        self.set_status(if count == 0 {
+            String::new()
+        } else if view == 2 {
+            format!("{count} download{} in {}", if count == 1 { "" } else { "s" }, self.io.paths.wallpapers.display())
+        } else {
+            format!("{count} {noun}{}", if count == 1 || view == 3 { "" } else { "s" })
+        });
+        self.sync_busy();
+        self.load_thumbs(ListKind::Other, items, generation);
+    }
+
+    // ---- preview ----
+
+    fn open_tile(self: &Rc<Self>, id: &str) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let (item, placeholder, generation, favorite, downloaded) = {
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
+            let listing = st.current();
+            let Some(idx) = listing.items.iter().position(|i| i.id == id) else { return };
+            let item = listing.items[idx].clone();
+            let placeholder = listing.model.row_data(idx).map(|t| t.thumb).unwrap_or_default();
+            st.preview_generation += 1;
+            st.preview = Some(item.clone());
+            (item, placeholder, st.preview_generation, st.favorites.contains(id), st.downloaded.contains(id))
+        };
+
+        // Show the thumbnail immediately; the full image cross-fades in when ready.
+        ui.set_preview_thumb(placeholder);
+        ui.set_preview_image(Image::default());
+        ui.set_preview_loading(true);
+        ui.set_preview_progress(0.0);
+        ui.set_preview_info(item.info().into());
+        ui.set_preview_credit(item.credit.as_str().into());
+        ui.set_preview_id(item.id.as_str().into());
+        ui.set_preview_favorite(favorite);
+        ui.set_preview_downloaded(downloaded);
+        ui.set_preview_open(true);
+
+        // Decode no larger than the window needs — less to upload, no hitch.
+        let size = ui.window().size();
+        let max_px = size.width.max(size.height).clamp(1280, 3840);
+
+        let io = self.io.clone();
+        let weak = self.ui.clone();
+        let fut = self.spawn_io(async move {
+            let path = io.paths.previews.join(format!("{}.{}", item.id, url_ext(&item.full_url)));
+            let mut last_pct = -1;
+            net::download(&io.http, &item.full_url, &path, move |p| {
+                let pct = (p * 100.0) as i32;
+                if pct != last_pct {
+                    last_pct = pct;
+                    let weak = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.set_preview_progress(p);
+                        }
+                    });
+                }
+            })
+            .await?;
+            tokio::task::spawn_blocking(move || imaging::load_scaled(&path, max_px)).await?
+        });
+        let app = self.clone();
+        spawn_local(async move {
+            let result = fut.await;
+            if app.state.borrow().preview_generation != generation {
+                return; // closed or replaced
+            }
+            let Some(ui) = app.ui.upgrade() else { return };
+            match result {
+                Ok(buf) => ui.set_preview_image(Image::from_rgb8(buf)),
+                Err(e) => app.set_status(format!("Couldn't load full image: {e:#}")),
+            }
+            ui.set_preview_loading(false);
+        });
+    }
+
+    fn close_preview(self: &Rc<Self>) {
+        let generation = {
+            let mut st = self.state.borrow_mut();
+            st.preview_generation += 1;
+            st.preview = None;
+            st.preview_generation
+        };
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_preview_open(false);
+        }
+        // Free the big textures once the fade-out has finished.
+        let app = self.clone();
+        slint::Timer::single_shot(Duration::from_millis(400), move || {
+            if app.state.borrow().preview_generation == generation
+                && let Some(ui) = app.ui.upgrade()
+            {
+                ui.set_preview_image(Image::default());
+                ui.set_preview_thumb(Image::default());
+            }
+        });
+    }
+
+    fn mark_downloaded(&self, item: &Item, path: &std::path::Path) {
+        if let Err(e) = self.store.add_download(item, path) {
+            eprintln!("saving download: {e:#}");
+        }
+        self.state.borrow_mut().downloaded.insert(item.id.clone());
+        if let Some(ui) = self.ui.upgrade()
+            && ui.get_preview_id() == item.id.as_str()
+        {
+            ui.set_preview_downloaded(true);
+        }
+    }
+
+    fn download_preview(self: &Rc<Self>) {
+        let item = {
+            let mut st = self.state.borrow_mut();
+            let Some(item) = st.preview.clone() else { return };
+            if st.downloading || st.downloaded.contains(&item.id) {
+                return;
+            }
+            st.downloading = true;
+            item
+        };
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_downloading(true);
+        }
+        let io = self.io.clone();
+        let job_item = item.clone();
+        let fut = self.spawn_io(async move { autochange::download_full(&io.http, &io.paths, &job_item).await });
+        let app = self.clone();
+        spawn_local(async move {
+            let result = fut.await;
+            app.state.borrow_mut().downloading = false;
+            if let Some(ui) = app.ui.upgrade() {
+                ui.set_downloading(false);
+            }
+            match result {
+                Ok(path) => {
+                    app.mark_downloaded(&item, &path);
+                    app.set_status(format!("Downloaded ✓  {}", path.display()));
+                }
+                Err(e) => app.set_status(format!("Download failed: {e:#}")),
+            }
+        });
+    }
+
+    fn apply_preview(self: &Rc<Self>) {
+        let (item, unsplash_key) = {
+            let mut st = self.state.borrow_mut();
+            if st.applying {
+                return;
+            }
+            let Some(item) = st.preview.clone() else { return };
+            st.applying = true;
+            (item, st.config.key(SourceKind::Unsplash))
+        };
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_applying(true);
+        }
+        self.set_status("Setting wallpaper…");
+
+        let io = self.io.clone();
+        let job_item = item.clone();
+        let fut = self.spawn_io(async move {
+            autochange::download_and_apply(&io.http, &io.paths, &job_item, unsplash_key).await
+        });
+        let app = self.clone();
+        spawn_local(async move {
+            let result = fut.await;
+            app.state.borrow_mut().applying = false;
+            if let Some(ui) = app.ui.upgrade() {
+                ui.set_applying(false);
+            }
+            match result {
+                Ok(dest) => {
+                    if let Err(e) = app.store.add_history(&item) {
+                        eprintln!("saving history: {e:#}");
+                    }
+                    app.mark_downloaded(&item, &dest);
+                    app.set_status(format!("Wallpaper set ✓  (saved to {})", dest.display()));
+                }
+                Err(e) => app.set_status(format!("Couldn't set wallpaper: {e:#}")),
+            }
+        });
+    }
+
+    fn open_in_browser(&self) {
+        let Some(url) = self.state.borrow().preview.as_ref().map(|i| i.page_url.clone()) else {
+            return;
+        };
+        if let Err(e) = open_url(&url) {
+            self.set_status(format!("Couldn't open browser: {e}"));
+        }
+    }
+
+    // ---- favorites ----
+
+    fn toggle_favorite(&self, id: &str) {
+        let Some(item) = self.state.borrow().find_item(id) else { return };
+        let on = !self.state.borrow().favorites.contains(id);
+        if let Err(e) = self.store.set_favorite(&item, on) {
+            self.set_status(format!("Couldn't save favorite: {e:#}"));
+            return;
+        }
+
+        let updates: Vec<(Rc<VecModel<Tile>>, usize)> = {
+            let mut st = self.state.borrow_mut();
+            if on {
+                st.favorites.insert(id.to_string());
+            } else {
+                st.favorites.remove(id);
+            }
+            [&st.browse, &st.other]
+                .into_iter()
+                .filter_map(|l| l.items.iter().position(|i| i.id == id).map(|idx| (l.model.clone(), idx)))
+                .collect()
+        };
+        for (model, idx) in updates {
+            if let Some(mut tile) = model.row_data(idx) {
+                tile.favorite = on;
+                model.set_row_data(idx, tile);
+            }
+        }
+        if let Some(ui) = self.ui.upgrade()
+            && ui.get_preview_id() == id
+        {
+            ui.set_preview_favorite(on);
+        }
+    }
+
+    // ---- settings ----
+
+    fn open_settings(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let rows: Vec<SourceRow> = {
+            let mut st = self.state.borrow_mut();
+            st.config_before = st.config.clone();
+            st.settings_rows = SourceKind::ALL.into_iter().filter(|&k| k != SourceKind::Reddit).collect();
+            st.settings_rows.iter().map(|&k| source_row(k, &st.config)).collect()
+        };
+        self.settings_model.set_vec(rows);
+        {
+            let st = self.state.borrow();
+            let cfg = &st.config;
+            ui.set_reddit_client_id(cfg.reddit.client_id.as_str().into());
+            ui.set_reddit_subreddits(cfg.reddit.subreddits.as_str().into());
+            ui.set_auto_enabled(cfg.auto.enabled);
+            ui.set_auto_interval_index(
+                INTERVALS_MIN.iter().position(|&m| m == cfg.auto.interval_minutes).unwrap_or(2) as i32,
+            );
+            ui.set_auto_pool_index(Pool::ALL.iter().position(|&p| p == cfg.auto.pool).unwrap_or(0) as i32);
+        }
+        self.sync_reddit_ui();
+        ui.set_settings_open(true);
+    }
+
+    fn sync_reddit_ui(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let st = self.state.borrow();
+        let cfg = &st.config;
+        let user = cfg.reddit.username.clone().filter(|_| cfg.reddit_logged_in());
+        ui.set_reddit_enabled(cfg.is_enabled(SourceKind::Reddit));
+        ui.set_reddit_user(match (&user, cfg.reddit_logged_in()) {
+            (Some(u), _) if !u.is_empty() => u.as_str().into(),
+            (_, true) => "(logged in)".into(),
+            _ => "".into(),
+        });
+        ui.set_reddit_status(
+            match (cfg.is_enabled(SourceKind::Reddit), cfg.reddit_logged_in(), &user) {
+                (false, _, _) => "Off".to_string(),
+                (true, true, Some(u)) if !u.is_empty() => format!("● Logged in as u/{u}"),
+                (true, true, _) => "● Logged in".to_string(),
+                (true, false, _) if cfg.reddit.client_id.trim().is_empty() => "Needs setup".to_string(),
+                (true, false, _) => "Not logged in".to_string(),
+            }
+            .into(),
+        );
+    }
+
+    fn update_settings_row(&self, i: usize) {
+        let st = self.state.borrow();
+        if let Some(&kind) = st.settings_rows.get(i) {
+            self.settings_model.set_row_data(i, source_row(kind, &st.config));
+        }
+    }
+
+    fn source_toggled(&self, i: usize, on: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            let Some(&kind) = st.settings_rows.get(i) else { return };
+            st.config.enabled.insert(kind.id().into(), on);
+        }
+        self.update_settings_row(i);
+    }
+
+    fn source_key_edited(&self, i: usize, key: &str) {
+        {
+            let mut st = self.state.borrow_mut();
+            let Some(&kind) = st.settings_rows.get(i) else { return };
+            st.config.keys.insert(kind.id().into(), key.trim().into());
+        }
+        // Only the status badge changes; the LineEdit keeps its own text.
+        let st = self.state.borrow();
+        if let (Some(&kind), Some(mut row)) = (st.settings_rows.get(i), self.settings_model.row_data(i)) {
+            let fresh = source_row(kind, &st.config);
+            row.status = fresh.status;
+            row.ready = fresh.ready;
+            self.settings_model.set_row_data(i, row);
+        }
+    }
+
+    fn source_get_key(&self, i: usize) {
+        let url = self.state.borrow().settings_rows.get(i).map(|k| k.key_url());
+        if let Some(url) = url.filter(|u| !u.is_empty())
+            && let Err(e) = open_url(url)
+        {
+            self.set_status(format!("Couldn't open browser: {e}"));
+        }
+    }
+
+    fn save_config(&self) {
+        let st = self.state.borrow();
+        if let Err(e) = st.config.save(&self.io.paths.config) {
+            drop(st);
+            self.set_status(format!("Couldn't save settings: {e:#}"));
+        }
+    }
+
+    fn reddit_login(self: &Rc<Self>) {
+        let client_id = self.state.borrow().config.reddit.client_id.trim().to_string();
+        if client_id.is_empty() {
+            return;
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_reddit_busy(true);
+            ui.set_reddit_status("Approve FreePaper in your browser…".into());
+        }
+        let io = self.io.clone();
+        let fut = self.spawn_io(async move { reddit::login(&io.http, &client_id).await });
+        let app = self.clone();
+        spawn_local(async move {
+            let result = fut.await;
+            if let Some(ui) = app.ui.upgrade() {
+                ui.set_reddit_busy(false);
+            }
+            match result {
+                Ok(login) => {
+                    {
+                        let mut st = app.state.borrow_mut();
+                        st.config.reddit.refresh_token = Some(login.refresh_token);
+                        st.config.reddit.username = Some(login.username);
+                        st.config.enabled.insert(SourceKind::Reddit.id().into(), true);
+                        st.reddit = st.config.reddit_session();
+                    }
+                    app.save_config(); // keep the login even if the app is closed without "Done"
+                    app.sync_reddit_ui();
+                }
+                Err(e) => {
+                    app.sync_reddit_ui();
+                    if let Some(ui) = app.ui.upgrade() {
+                        ui.set_reddit_status(format!("Login failed: {e:#}").into());
+                    }
+                }
+            }
+        });
+    }
+
+    fn reddit_logout(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.config.reddit.refresh_token = None;
+            st.config.reddit.username = None;
+            st.reddit = None;
+        }
+        self.save_config();
+        self.sync_reddit_ui();
+    }
+
+    fn read_auto_settings(&self, enabled: Option<bool>) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let mut st = self.state.borrow_mut();
+        if let Some(on) = enabled {
+            st.config.auto.enabled = on;
+        }
+        st.config.auto.interval_minutes =
+            INTERVALS_MIN.get(ui.get_auto_interval_index() as usize).copied().unwrap_or(60);
+        st.config.auto.pool = Pool::ALL.get(ui.get_auto_pool_index() as usize).copied().unwrap_or_default();
+    }
+
+    fn close_settings(self: &Rc<Self>) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_settings_open(false);
+        }
+        let (changed, sources_changed, auto_changed, config) = {
+            let mut st = self.state.borrow_mut();
+            let (before, now) = (&st.config_before, &st.config);
+            let sources_changed = before.enabled != now.enabled || before.keys != now.keys || before.reddit != now.reddit;
+            let auto_changed = before.auto != now.auto;
+            let changed = before != now;
+            st.reddit = st.config.reddit_session();
+            st.config_before = st.config.clone();
+            (changed, sources_changed, auto_changed, st.config.clone())
+        };
+        if !changed {
+            return;
+        }
+        self.save_config();
+        self.refresh_source_choices();
+        if auto_changed {
+            let fut = self.spawn_io(async move {
+                tokio::task::spawn_blocking(move || autochange::sync_timer(&config)).await??;
+                Ok(())
+            });
+            let app = self.clone();
+            spawn_local(async move {
+                if let Err(e) = fut.await {
+                    app.set_status(format!("Couldn't set up auto-change: {e:#}"));
+                }
+            });
+        }
+        if sources_changed {
+            self.search();
+        }
+    }
+
+    /// "Change now": same picking logic as the background timer.
+    fn change_now(self: &Rc<Self>) {
+        self.read_auto_settings(None);
+        let set_auto_status = |app: &App, s: String| {
+            if let Some(ui) = app.ui.upgrade() {
+                ui.set_auto_status(s.into());
+            }
+        };
+        set_auto_status(self, "Changing…".into());
+        let (config, reddit) = {
+            let st = self.state.borrow();
+            (st.config.clone(), st.reddit.clone())
+        };
+        let local = match config.auto.pool {
+            Pool::Sources => None,
+            pool => match autochange::pick_local(&self.store, pool) {
+                Ok(Some(item)) => Some(item),
+                Ok(None) => {
+                    set_auto_status(self, format!("No {} yet.", if pool == Pool::Favorites { "favorites" } else { "downloads" }));
+                    return;
+                }
+                Err(e) => {
+                    set_auto_status(self, format!("Failed: {e:#}"));
+                    return;
+                }
+            },
+        };
+        let recent: HashSet<String> =
+            self.store.history().unwrap_or_default().into_iter().take(200).map(|i| i.id).collect();
+        let io = self.io.clone();
+        let fut = self.spawn_io(async move {
+            let item = match local {
+                Some(item) => item,
+                None => autochange::pick_remote(&io.http, &config, reddit.as_ref(), &recent).await?,
+            };
+            let dest =
+                autochange::download_and_apply(&io.http, &io.paths, &item, config.key(SourceKind::Unsplash)).await?;
+            Ok((item, dest))
+        });
+        let app = self.clone();
+        spawn_local(async move {
+            match fut.await {
+                Ok((item, dest)) => {
+                    let _ = app.store.add_history(&item);
+                    app.mark_downloaded(&item, &dest);
+                    let what = if item.credit.is_empty() { item.id.clone() } else { item.credit.clone() };
+                    set_auto_status(&app, format!("Set ✓ {what}"));
+                }
+                Err(e) => set_auto_status(&app, format!("Failed: {e:#}")),
+            }
+        });
+    }
+}
+
+fn run_headless_next() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let paths = paths::Paths::new()?;
+    match rt.block_on(autochange::run_next(&paths)) {
+        Ok(item) => {
+            println!("Wallpaper set: {} ({})", item.id, item.page_url);
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("FreePaper --next: {e:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    if std::env::args().any(|a| a == "--next") {
+        return run_headless_next();
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_name("FreePaper-io")
+        .enable_all()
+        .build()?;
+    let io = Arc::new(Io {
+        http: net::client()?,
+        paths: paths::Paths::new()?,
+        thumb_slots: tokio::sync::Semaphore::new(THUMB_SLOTS),
+        rt: rt.handle().clone(),
+    });
+    let store = store::Store::open(&io.paths.db)?;
+    let favorites = store.favorite_ids()?;
+    let downloaded: HashSet<String> = store.downloads()?.into_iter().map(|i| i.id).collect();
+    let config = Config::load(&io.paths.config);
+
+    let ui = AppWindow::new()?;
+    // Wayland app id = name of the .desktop file, so KDE shows the right icon/name.
+    if let Err(e) = slint::set_xdg_app_id("FreePaper") {
+        eprintln!("couldn't set app id: {e}");
+    }
+    ui.set_sorting_labels(ModelRc::new(VecModel::from(
+        Sorting::LABELS.iter().map(|s| SharedString::from(*s)).collect::<Vec<_>>(),
+    )));
+    let browse = Listing::new();
+    ui.set_tiles(ModelRc::from(browse.model.clone()));
+    let settings_model = Rc::new(VecModel::<SourceRow>::default());
+    ui.set_source_rows(ModelRc::from(settings_model.clone()));
+
+    // Keep the timer pointing at this binary if auto-change is on.
+    if config.auto.enabled {
+        let cfg = config.clone();
+        rt.spawn_blocking(move || {
+            if let Err(e) = autochange::sync_timer(&cfg) {
+                eprintln!("auto-change timer: {e:#}");
+            }
+        });
+    }
+
+    let app = Rc::new(App {
+        thumb_queue: RefCell::default(),
+        thumb_timer: slint::Timer::default(),
+        ui: ui.as_weak(),
+        io,
+        store,
+        settings_model,
+        state: RefCell::new(State {
+            view: 0,
+            browse,
+            other: Listing::new(),
+            browse_scroll: 0.0,
+            query: None,
+            cursors: Vec::new(),
+            favorites,
+            downloaded,
+            preview: None,
+            preview_generation: 0,
+            applying: false,
+            downloading: false,
+            reddit: config.reddit_session(),
+            config_before: config.clone(),
+            config,
+            source_choices: Vec::new(),
+            settings_rows: Vec::new(),
+        }),
+    });
+
+    macro_rules! on {
+        ($setter:ident, |$app:ident $(, $arg:ident)*| $body:expr) => {{
+            let $app = app.clone();
+            ui.$setter(move |$($arg),*| $body);
+        }};
+    }
+    on!(on_search, |a| a.search());
+    on!(on_load_more, |a| a.load_more());
+    on!(on_switch_view, |a, v| a.show_view(v));
+    on!(on_open_tile, |a, id| a.open_tile(&id));
+    on!(on_toggle_favorite, |a, id| a.toggle_favorite(&id));
+    on!(on_apply_preview, |a| a.apply_preview());
+    on!(on_download_preview, |a| a.download_preview());
+    on!(on_open_in_browser, |a| a.open_in_browser());
+    on!(on_close_preview, |a| a.close_preview());
+    on!(on_open_settings, |a| a.open_settings());
+    on!(on_close_settings, |a| a.close_settings());
+    on!(on_source_toggled, |a, i, on| a.source_toggled(i as usize, on));
+    on!(on_source_key_edited, |a, i, key| a.source_key_edited(i as usize, &key));
+    on!(on_source_get_key, |a, i| a.source_get_key(i as usize));
+    on!(on_reddit_toggled, |a, on| {
+        a.state.borrow_mut().config.enabled.insert(SourceKind::Reddit.id().into(), on);
+        a.sync_reddit_ui();
+    });
+    on!(on_reddit_client_id_edited, |a, text| {
+        {
+            let mut st = a.state.borrow_mut();
+            let new = text.trim().to_string();
+            if new != st.config.reddit.client_id {
+                // A login belongs to one app; changing the app means logging in again.
+                st.config.reddit.client_id = new;
+                st.config.reddit.refresh_token = None;
+                st.config.reddit.username = None;
+            }
+        }
+        if let Some(ui) = a.ui.upgrade() {
+            ui.set_reddit_client_id(text);
+        }
+        a.sync_reddit_ui();
+    });
+    on!(on_reddit_subreddits_edited, |a, text| {
+        a.state.borrow_mut().config.reddit.subreddits = text.to_string();
+    });
+    on!(on_reddit_create_app, |a| {
+        if let Err(e) = open_url("https://www.reddit.com/prefs/apps") {
+            a.set_status(format!("Couldn't open browser: {e}"));
+        }
+    });
+    on!(on_reddit_login, |a| a.reddit_login());
+    on!(on_reddit_logout, |a| a.reddit_logout());
+    on!(on_auto_toggled, |a, on| {
+        a.read_auto_settings(Some(on));
+        if let Some(ui) = a.ui.upgrade() {
+            ui.set_auto_enabled(on);
+        }
+    });
+    on!(on_auto_changed, |a| a.read_auto_settings(None));
+    on!(on_change_now, |a| a.change_now());
+
+    app.refresh_source_choices();
+    app.search();
+
+    // Dev aid: `FREEPAPER_BENCH=1 SLINT_DEBUG_PERFORMANCE=refresh_full_speed,console cargo run`
+    // scrolls continuously (pulling in new pages) so frame drops show in the FPS log.
+    let _bench = std::env::var_os("FREEPAPER_BENCH").map(|_| {
+        let timer = slint::Timer::default();
+        let weak = ui.as_weak();
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(4), move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_scroll_y(ui.get_scroll_y() - 3.0);
+            }
+        });
+        timer
+    });
+
+    ui.run()?;
+    rt.shutdown_background();
+    Ok(())
+}

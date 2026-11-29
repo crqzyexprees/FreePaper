@@ -1,0 +1,320 @@
+//! Wallpaper sources. Each adapter turns a `Query` into a `Page` of normalised `Item`s.
+//! To add a source: write an adapter module, add a `SourceKind` variant, and wire it
+//! into `search()` below. Settings, the source picker and "All sources" pick it up.
+
+pub mod bing;
+pub mod pexels;
+pub mod pixabay;
+pub mod reddit;
+pub mod unsplash;
+pub mod wallhaven;
+pub mod wallpaperscraft;
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+
+use crate::model::Item;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SourceKind {
+    Wallhaven,
+    Unsplash,
+    Pexels,
+    Pixabay,
+    Reddit,
+    WallpapersCraft,
+    Bing,
+}
+
+/// What a source needs before it can be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Auth {
+    None,
+    ApiKey,
+    RedditLogin,
+}
+
+impl SourceKind {
+    pub const ALL: [SourceKind; 7] = [
+        SourceKind::Wallhaven,
+        SourceKind::Unsplash,
+        SourceKind::Pexels,
+        SourceKind::Pixabay,
+        SourceKind::Reddit,
+        SourceKind::WallpapersCraft,
+        SourceKind::Bing,
+    ];
+
+    /// Stable id used in config files and item ids.
+    pub fn id(self) -> &'static str {
+        match self {
+            SourceKind::Wallhaven => "wallhaven",
+            SourceKind::Unsplash => "unsplash",
+            SourceKind::Pexels => "pexels",
+            SourceKind::Pixabay => "pixabay",
+            SourceKind::Reddit => "reddit",
+            SourceKind::WallpapersCraft => "wallpaperscraft",
+            SourceKind::Bing => "bing",
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.id() == id)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SourceKind::Wallhaven => "Wallhaven",
+            SourceKind::Unsplash => "Unsplash",
+            SourceKind::Pexels => "Pexels",
+            SourceKind::Pixabay => "Pixabay",
+            SourceKind::Reddit => "Reddit",
+            SourceKind::WallpapersCraft => "WallpapersCraft",
+            SourceKind::Bing => "Bing daily",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            SourceKind::Wallhaven => "Huge wallpaper library — art, anime, photography. No key needed.",
+            SourceKind::Unsplash => "High-quality free photography. Needs a free API key (Access Key).",
+            SourceKind::Pexels => "Free stock photos. Needs a free API key.",
+            SourceKind::Pixabay => "Free photos and illustrations (max 1280px via the free API). Needs a free API key.",
+            SourceKind::Reddit => "Latest posts from subreddits you choose, using your own Reddit login.",
+            SourceKind::WallpapersCraft => "Wallpapers pre-sized to your resolution. Single-tag search. No key needed.",
+            SourceKind::Bing => "Bing's photo of the day for the last ~2 weeks. Ignores search text.",
+        }
+    }
+
+    pub fn auth(self) -> Auth {
+        match self {
+            SourceKind::Unsplash | SourceKind::Pexels | SourceKind::Pixabay => Auth::ApiKey,
+            SourceKind::Reddit => Auth::RedditLogin,
+            _ => Auth::None,
+        }
+    }
+
+    /// Where to get credentials.
+    pub fn key_url(self) -> &'static str {
+        match self {
+            SourceKind::Unsplash => "https://unsplash.com/oauth/applications",
+            SourceKind::Pexels => "https://www.pexels.com/api/",
+            SourceKind::Pixabay => "https://pixabay.com/api/docs/",
+            SourceKind::Reddit => "https://www.reddit.com/prefs/apps",
+            _ => "",
+        }
+    }
+
+    /// Whether search text is used. Sources that ignore it are left out of
+    /// "All sources" when you search for something specific.
+    pub fn uses_query(self) -> bool {
+        self != SourceKind::Bing
+    }
+
+    /// Whether the General/Anime/People filter applies.
+    pub fn has_categories(self) -> bool {
+        self == SourceKind::Wallhaven
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sorting {
+    Relevance,
+    Latest,
+    #[default]
+    TopMonth,
+    TopYear,
+    Views,
+    Favorites,
+    Random,
+    Hot,
+}
+
+impl Sorting {
+    /// Must match the order of `LABELS`; sources map these as best they can.
+    pub const LABELS: [&str; 8] = [
+        "Relevance",
+        "Latest",
+        "Top this month",
+        "Top this year",
+        "Most viewed",
+        "Most favorited",
+        "Random",
+        "Hot",
+    ];
+
+    pub fn from_index(i: i32) -> Self {
+        use Sorting::*;
+        [Relevance, Latest, TopMonth, TopYear, Views, Favorites, Random, Hot]
+            .get(i as usize)
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+/// Must match the order of the resolution ComboBox in `ui/app.slint`.
+pub const MIN_RESOLUTIONS: [Option<&str>; 4] =
+    [None, Some("1920x1080"), Some("2560x1440"), Some("3840x2160")];
+
+pub fn parse_resolution(s: &str) -> Option<(u32, u32)> {
+    let (w, h) = s.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+#[derive(Debug, Clone)]
+pub struct Query {
+    pub text: String,
+    pub sorting: Sorting,
+    /// general, anime, people (Wallhaven only)
+    pub categories: [bool; 3],
+    pub min_resolution: Option<String>,
+    pub page: u32,
+    /// Source-specific paging state: Wallhaven's random seed, Reddit's `after`.
+    pub cursor: Option<String>,
+}
+
+impl Default for Query {
+    fn default() -> Self {
+        Query {
+            text: String::new(),
+            sorting: Sorting::default(),
+            categories: [true, true, false],
+            min_resolution: None,
+            page: 1,
+            cursor: None,
+        }
+    }
+}
+
+pub struct Page {
+    pub items: Vec<Item>,
+    pub has_more: bool,
+    pub total: Option<u64>,
+    pub cursor: Option<String>,
+}
+
+impl Page {
+    fn empty() -> Self {
+        Page { items: Vec::new(), has_more: false, total: Some(0), cursor: None }
+    }
+}
+
+/// Credentials for one request, cloned from config on the UI thread.
+#[derive(Clone, Default)]
+pub struct Creds {
+    pub key: Option<String>,
+    pub reddit: Option<reddit::Session>,
+}
+
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub async fn search(kind: SourceKind, http: &reqwest::Client, creds: &Creds, q: &Query) -> Result<Page> {
+    let key = || creds.key.as_deref().context("no API key — add one in Settings");
+    let fut = async {
+        match kind {
+            SourceKind::Wallhaven => wallhaven::search(http, q).await,
+            SourceKind::Unsplash => unsplash::search(http, key()?, q).await,
+            SourceKind::Pexels => pexels::search(http, key()?, q).await,
+            SourceKind::Pixabay => pixabay::search(http, key()?, q).await,
+            SourceKind::Reddit => {
+                let session = creds.reddit.as_ref().context("not logged in — log in under Settings")?;
+                reddit::search(http, session, q).await
+            }
+            SourceKind::WallpapersCraft => wallpaperscraft::search(http, q).await,
+            SourceKind::Bing => bing::search(http, q).await,
+        }
+    };
+    tokio::time::timeout(SEARCH_TIMEOUT, fut).await.context("timed out")?
+}
+
+/// Turn HTTP errors into messages a user can act on.
+async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    let detail: String = body.chars().take(160).collect();
+    match status.as_u16() {
+        401 | 403 => bail!("API key or login rejected ({status}) {detail}"),
+        429 => bail!("rate limited — try again in a minute"),
+        _ => bail!("HTTP {status} {detail}"),
+    }
+}
+
+/// Scale `(w, h)` down so the long side is at most `max`.
+fn fit(w: u32, h: u32, max: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || w.max(h) <= max {
+        return (w, h);
+    }
+    if w >= h {
+        (max, (h as u64 * max as u64 / w as u64) as u32)
+    } else {
+        ((w as u64 * max as u64 / h as u64) as u32, max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_roundtrip() {
+        for k in SourceKind::ALL {
+            assert_eq!(SourceKind::from_id(k.id()), Some(k));
+        }
+    }
+
+    #[test]
+    fn fit_scales_long_side() {
+        assert_eq!(fit(6000, 4000, 3840), (3840, 2560));
+        assert_eq!(fit(1000, 500, 3840), (1000, 500));
+        assert_eq!(fit(0, 0, 10), (0, 0));
+    }
+
+    #[test]
+    fn resolution_parse() {
+        assert_eq!(parse_resolution("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_resolution("nope"), None);
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    //! Hit the real sites. Run with: cargo test -- --ignored --nocapture
+    use super::*;
+
+    async fn check_source(kind: SourceKind, text: &str) {
+        let http = crate::net::client().unwrap();
+        let q = Query { text: text.into(), sorting: Sorting::Latest, ..Query::default() };
+        let page = search(kind, &http, &Creds::default(), &q).await.unwrap();
+        assert!(!page.items.is_empty(), "{kind:?} returned no items");
+        let item = &page.items[0];
+        for url in [&item.thumb_url, &item.full_url] {
+            let resp = http.get(url.as_str()).send().await.unwrap();
+            let ctype = resp.headers().get("content-type").map(|v| v.to_str().unwrap_or("").to_string()).unwrap_or_default();
+            assert!(resp.status().is_success() && ctype.starts_with("image/"), "{kind:?} {url}: {} {ctype}", resp.status());
+        }
+        println!("{kind:?}: {} items, has_more={}, first={} {}x{}", page.items.len(), page.has_more, item.id, item.width, item.height);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn wallhaven_live() {
+        check_source(SourceKind::Wallhaven, "mountains").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn wallpaperscraft_live() {
+        check_source(SourceKind::WallpapersCraft, "mountains").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bing_live() {
+        check_source(SourceKind::Bing, "").await;
+    }
+}

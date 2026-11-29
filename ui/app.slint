@@ -1,0 +1,798 @@
+import { Button, LineEdit, ComboBox, CheckBox, ScrollView, Spinner, Switch, Palette } from "std-widgets.slint";
+
+export struct Tile {
+    id: string,
+    thumb: image,
+    loaded: bool,
+    label: string,
+    favorite: bool,
+}
+
+export struct SourceRow {
+    id: string,
+    name: string,
+    about: string,
+    enabled: bool,
+    needs-key: bool,
+    key: string,
+    status: string,
+    ready: bool,
+}
+
+// Shared motion curves so everything moves the same way.
+global Motion {
+    out property <duration> fast: 140ms;
+    out property <duration> normal: 220ms;
+    out property <duration> slow: 320ms;
+}
+
+component HeartButton inherits Rectangle {
+    in property <bool> on;
+    out property <bool> hovered: ta.has-hover;
+    callback clicked();
+
+    width: 32px;
+    height: 32px;
+    border-radius: 16px;
+    background: ta.has-hover ? #000000d0 : #00000080;
+    animate background { duration: Motion.fast; }
+
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.on ? "♥" : "♡";
+        color: root.on ? #ff5c7a : #ffffff;
+        font-size: 18px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component TileCard inherits Rectangle {
+    in property <Tile> tile;
+    callback clicked();
+    callback favorite-clicked();
+
+    border-radius: 10px;
+    clip: true;
+    // static placeholder until the thumbnail fades in (no per-tile animation cost)
+    background: @linear-gradient(135deg, #2e2e35 0%, #24242a 100%);
+
+    Image {
+        width: 100%;
+        height: 100%;
+        source: root.tile.thumb;
+        image-fit: cover;
+        opacity: root.tile.loaded ? 1 : 0;
+        animate opacity { duration: Motion.slow; easing: ease-out; }
+        // gentle zoom on hover
+        transform-scale: main-ta.has-hover || heart.hovered ? 1.045 : 1.0;
+        animate transform-scale { duration: Motion.slow; easing: ease-out; }
+    }
+
+    main-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Rectangle {
+        y: parent.height - self.height;
+        width: 100%;
+        height: 30px;
+        background: @linear-gradient(0deg, #000000c0 0%, #00000000 100%);
+        opacity: main-ta.has-hover || heart.hovered ? 1 : 0;
+        animate opacity { duration: Motion.normal; easing: ease-out; }
+        // fully transparent → don't draw at all (avoids an offscreen layer per tile)
+        visible: self.opacity > 0.01;
+
+        Text {
+            x: 10px;
+            width: parent.width - 20px;
+            height: 100%;
+            text: root.tile.label;
+            color: #ffffff;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    heart := HeartButton {
+        x: parent.width - self.width - 8px;
+        y: 8px;
+        on: root.tile.favorite;
+        opacity: root.tile.favorite || main-ta.has-hover || self.hovered ? 1 : 0;
+        animate opacity { duration: Motion.normal; easing: ease-out; }
+        visible: self.opacity > 0.01;
+        clicked => { root.favorite-clicked(); }
+    }
+}
+
+component SectionTitle inherits Text {
+    font-size: 16px;
+    font-weight: 700;
+}
+
+component Card inherits Rectangle {
+    border-radius: 10px;
+    background: Palette.alternate-background;
+    border-width: 1px;
+    border-color: Palette.border;
+}
+
+component SourceCard inherits Card {
+    in property <SourceRow> source;
+    callback toggled(bool);
+    callback key-edited(string);
+    callback get-key();
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 12px;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 3px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    Text {
+                        text: root.source.name;
+                        font-size: 15px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: root.source.status;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        color: !root.source.enabled ? #8b8b96 : root.source.ready ? #3fb950 : #d29922;
+                    }
+                }
+                Text {
+                    text: root.source.about;
+                    font-size: 12px;
+                    opacity: 0.7;
+                    wrap: word-wrap;
+                }
+            }
+
+            Switch {
+                checked: root.source.enabled;
+                toggled => { root.toggled(self.checked); }
+            }
+        }
+
+        if root.source.needs-key: HorizontalLayout {
+            spacing: 8px;
+            LineEdit {
+                horizontal-stretch: 1;
+                input-type: password;
+                placeholder-text: "Paste your " + root.source.name + " API key";
+                text: root.source.key;
+                edited(text) => { root.key-edited(text); }
+            }
+            Button {
+                text: "Get a free key ↗";
+                clicked => { root.get-key(); }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "FreePaper";
+    icon: @image-url("icon.svg");
+    preferred-width: 1100px;
+    preferred-height: 760px;
+    min-width: 600px;
+    min-height: 460px;
+
+    // ---- state driven from Rust ----
+    in property <[Tile]> tiles;
+    in-out property <int> view: 0; // 0 browse, 1 favorites, 2 downloads, 3 history
+    in property <string> status;
+    in property <bool> busy;
+    in property <string> empty-text: "No wallpapers found";
+    in-out property <length> scroll-y <=> grid.content-y;
+
+    // search controls
+    in-out property <string> query-text;
+    in property <[string]> source-labels;
+    in-out property <int> source-index: 0;
+    in-out property <int> sorting-index: 2;
+    in property <[string]> sorting-labels;
+    in-out property <int> min-res-index: 0;
+    in-out property <bool> cat-general: true;
+    in-out property <bool> cat-anime: true;
+    in-out property <bool> cat-people: false;
+    in property <bool> show-categories: true;
+
+    // preview overlay
+    in property <bool> preview-open;
+    in property <image> preview-thumb;
+    in property <image> preview-image;
+    in property <bool> preview-loading;
+    in property <float> preview-progress;
+    in property <string> preview-info;
+    in property <string> preview-credit;
+    in property <string> preview-id;
+    in property <bool> preview-favorite;
+    in property <bool> preview-downloaded;
+    in property <bool> downloading;
+    in property <bool> applying;
+
+    // settings overlay
+    in property <bool> settings-open;
+    in property <[SourceRow]> source-rows;
+    in property <string> reddit-client-id;
+    in property <string> reddit-subreddits;
+    in property <string> reddit-user;
+    in property <string> reddit-status;
+    in property <bool> reddit-enabled;
+    in property <bool> reddit-busy;
+    in property <bool> auto-enabled;
+    in-out property <int> auto-interval-index: 2;
+    in-out property <int> auto-pool-index: 0;
+    in property <string> auto-status;
+
+    // ---- callbacks into Rust ----
+    callback search();
+    callback load-more();
+    callback switch-view(int);
+    callback open-tile(string);
+    callback toggle-favorite(string);
+    callback apply-preview();
+    callback download-preview();
+    callback open-in-browser();
+    callback close-preview();
+    callback open-settings();
+    callback close-settings();
+    callback source-toggled(int, bool);
+    callback source-key-edited(int, string);
+    callback source-get-key(int);
+    callback reddit-toggled(bool);
+    callback reddit-client-id-edited(string);
+    callback reddit-subreddits-edited(string);
+    callback reddit-create-app();
+    callback reddit-login();
+    callback reddit-logout();
+    callback auto-toggled(bool);
+    callback auto-changed();
+    callback change-now();
+
+    function maybe-load-more() {
+        if (root.view == 0 && !root.busy && root.tiles.length > 0
+            && -grid.content-y + grid.visible-height > grid.content-height - 900px) {
+            root.load-more();
+        }
+    }
+
+    changed preview-open => {
+        if (root.preview-open) {
+            preview-keys.focus();
+        }
+    }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Button {
+                text: "Browse";
+                primary: root.view == 0;
+                clicked => { root.switch-view(0); }
+            }
+            Button {
+                text: "Favorites";
+                primary: root.view == 1;
+                clicked => { root.switch-view(1); }
+            }
+            Button {
+                text: "Downloads";
+                primary: root.view == 2;
+                clicked => { root.switch-view(2); }
+            }
+            Button {
+                text: "History";
+                primary: root.view == 3;
+                clicked => { root.switch-view(3); }
+            }
+
+            Rectangle { width: 4px; }
+
+            LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: "Search wallpapers…  (e.g. mountains, cyberpunk, minimal)";
+                text <=> root.query-text;
+                accepted => { root.search(); }
+            }
+            Button {
+                text: "Search";
+                clicked => { root.search(); }
+            }
+            Button {
+                text: "⚙ Settings";
+                clicked => { root.open-settings(); }
+            }
+        }
+
+        if root.view == 0: HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+
+            ComboBox {
+                model: root.source-labels;
+                current-index <=> root.source-index;
+                selected => { root.search(); }
+            }
+            ComboBox {
+                model: root.sorting-labels;
+                current-index <=> root.sorting-index;
+                selected => { root.search(); }
+            }
+            ComboBox {
+                model: ["Any resolution", "≥ 1920×1080", "≥ 2560×1440", "≥ 3840×2160"];
+                current-index <=> root.min-res-index;
+                selected => { root.search(); }
+            }
+            if root.show-categories: CheckBox {
+                text: "General";
+                checked <=> root.cat-general;
+                toggled => { root.search(); }
+            }
+            if root.show-categories: CheckBox {
+                text: "Anime";
+                checked <=> root.cat-anime;
+                toggled => { root.search(); }
+            }
+            if root.show-categories: CheckBox {
+                text: "People";
+                checked <=> root.cat-people;
+                toggled => { root.search(); }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+
+            grid := ScrollView {
+                property <length> gap: 12px;
+                property <length> min-tile: 240px;
+                property <int> cols: max(1, floor((self.visible-width - self.gap) / (self.min-tile + self.gap)));
+                property <length> tile-w: (self.visible-width - self.gap * (self.cols + 1)) / self.cols;
+                property <length> tile-h: self.tile-w * 9 / 16;
+                property <int> rows: ceil(root.tiles.length / self.cols);
+
+                width: 100%;
+                height: 100%;
+                content-width: self.visible-width;
+                content-height: self.rows * (self.tile-h + self.gap) + self.gap + 56px;
+
+                changed content-y => { root.maybe-load-more(); }
+                changed content-height => { root.maybe-load-more(); }
+                changed visible-height => { root.maybe-load-more(); }
+
+                for t[i] in root.tiles: TileCard {
+                    x: grid.gap + mod(i, grid.cols) * (grid.tile-w + grid.gap);
+                    y: grid.gap + floor(i / grid.cols) * (grid.tile-h + grid.gap);
+                    width: grid.tile-w;
+                    height: grid.tile-h;
+                    tile: t;
+                    clicked => { root.open-tile(t.id); }
+                    favorite-clicked => { root.toggle-favorite(t.id); }
+                }
+
+                if root.busy && root.tiles.length > 0: Spinner {
+                    x: (grid.visible-width - self.width) / 2;
+                    y: grid.content-height - 46px;
+                    width: 32px;
+                    height: 32px;
+                    indeterminate: true;
+                }
+            }
+
+            if root.tiles.length == 0: Rectangle {
+                if root.busy: Spinner {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 40px;
+                    height: 40px;
+                    indeterminate: true;
+                }
+                if !root.busy: Text {
+                    x: 24px;
+                    width: parent.width - 48px;
+                    height: 100%;
+                    text: root.empty-text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    opacity: 0.6;
+                    font-size: 15px;
+                }
+            }
+        }
+
+        Text {
+            text: root.status;
+            font-size: 12px;
+            opacity: 0.7;
+            overflow: elide;
+        }
+    }
+
+    // ---- full-window preview (always present; fades + scales in) ----
+    preview-keys := FocusScope {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        opacity: root.preview-open ? 1 : 0;
+        animate opacity { duration: Motion.normal; easing: ease-out; }
+        visible: self.opacity > 0.01;
+
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.close-preview();
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                root.apply-preview();
+                return accept;
+            }
+            if (event.text == "f") {
+                root.toggle-favorite(root.preview-id);
+                return accept;
+            }
+            if (event.text == "d") {
+                root.download-preview();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            background: #0b0b0ef0;
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { root.close-preview(); }
+            }
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    transform-scale: root.preview-open ? 1.0 : 0.96;
+                    animate transform-scale { duration: Motion.slow; easing: ease-out; }
+
+                    // low-res thumbnail first, full image cross-fades over it
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.preview-thumb;
+                        image-fit: contain;
+                    }
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.preview-image;
+                        image-fit: contain;
+                        opacity: root.preview-loading ? 0 : 1;
+                        animate opacity { duration: Motion.slow; easing: ease-in-out; }
+                    }
+                    TouchArea {
+                        x: (parent.width - self.width) / 2;
+                        width: min(parent.width, parent.height * 16 / 9);
+                        height: 100%;
+                    }
+
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: parent.height - 28px;
+                        width: min(parent.width * 0.5, 420px);
+                        height: 6px;
+                        border-radius: 3px;
+                        background: #ffffff30;
+                        opacity: root.preview-loading ? 1 : 0;
+                        animate opacity { duration: Motion.normal; }
+
+                        Rectangle {
+                            x: 0;
+                            width: parent.width * root.preview-progress;
+                            animate width { duration: 120ms; }
+                            height: 100%;
+                            border-radius: 3px;
+                            background: #3daee9;
+                        }
+                    }
+                }
+
+                if root.preview-credit != "": Text {
+                    text: root.preview-credit;
+                    color: #b8b8c0;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: center;
+
+                    Text {
+                        text: root.preview-info;
+                        color: #e6e6e6;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { width: 12px; }
+                    Button {
+                        text: root.preview-favorite ? "♥ Favorited" : "♡ Favorite";
+                        clicked => { root.toggle-favorite(root.preview-id); }
+                    }
+                    Button {
+                        text: root.downloading ? "Downloading…" : root.preview-downloaded ? "✓ Downloaded" : "⤓ Download";
+                        enabled: !root.downloading && !root.preview-downloaded;
+                        clicked => { root.download-preview(); }
+                    }
+                    Button {
+                        text: "Open page ↗";
+                        clicked => { root.open-in-browser(); }
+                    }
+                    Button {
+                        text: root.applying ? "Applying…" : "Set as wallpaper";
+                        primary: true;
+                        enabled: !root.applying;
+                        clicked => { root.apply-preview(); }
+                    }
+                    Button {
+                        text: "Close";
+                        clicked => { root.close-preview(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- settings panel ----
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #00000090;
+        opacity: root.settings-open ? 1 : 0;
+        animate opacity { duration: Motion.normal; easing: ease-out; }
+        visible: self.opacity > 0.01;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.close-settings(); }
+        }
+
+        panel := Card {
+            width: min(parent.width - 32px, 760px);
+            height: parent.height - 40px;
+            x: (parent.width - self.width) / 2;
+            y: 20px + (root.settings-open ? 0px : 24px);
+            animate y { duration: Motion.slow; easing: ease-out; }
+            background: Palette.background;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+
+            TouchArea { } // keep clicks inside the panel from closing it
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Settings";
+                        font-size: 22px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Done";
+                        primary: true;
+                        clicked => { root.close-settings(); }
+                    }
+                }
+
+                settings-scroll := ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        width: settings-scroll.visible-width;
+                        padding-right: 10px;
+                        spacing: 12px;
+
+                        SectionTitle { text: "Wallpaper sites"; }
+                        Text {
+                            text: "Switch on the sites you want. “All selected sites” in Browse searches every site that's on and ready. API keys are free and stay on this device.";
+                            wrap: word-wrap;
+                            font-size: 12px;
+                            opacity: 0.7;
+                        }
+
+                        for row[i] in root.source-rows: SourceCard {
+                            source: row;
+                            toggled(on) => { root.source-toggled(i, on); }
+                            key-edited(text) => { root.source-key-edited(i, text); }
+                            get-key => { root.source-get-key(i); }
+                        }
+
+                        // Reddit: per-device login with the person's own account.
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 3px;
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            alignment: start;
+                                            Text {
+                                                text: "Reddit";
+                                                font-size: 15px;
+                                                font-weight: 600;
+                                            }
+                                            Text {
+                                                text: root.reddit-status;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                color: !root.reddit-enabled ? #8b8b96 : root.reddit-user != "" ? #3fb950 : #d29922;
+                                            }
+                                        }
+                                        Text {
+                                            text: "Latest posts from subreddits you choose, using your own Reddit account. Free — no Reddit Premium needed.";
+                                            font-size: 12px;
+                                            opacity: 0.7;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    Switch {
+                                        checked: root.reddit-enabled;
+                                        toggled => { root.reddit-toggled(self.checked); }
+                                    }
+                                }
+
+                                Text {
+                                    text: "One-time setup on this device: create a Reddit app of type “installed app” with redirect URI  http://127.0.0.1:65010/callback , paste its client ID here, then log in. Your password goes only to Reddit.";
+                                    font-size: 12px;
+                                    opacity: 0.7;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        placeholder-text: "Reddit app client ID";
+                                        text: root.reddit-client-id;
+                                        edited(text) => { root.reddit-client-id-edited(text); }
+                                    }
+                                    Button {
+                                        text: "Create app ↗";
+                                        clicked => { root.reddit-create-app(); }
+                                    }
+                                }
+                                LineEdit {
+                                    placeholder-text: "Subreddits, comma-separated";
+                                    text: root.reddit-subreddits;
+                                    edited(text) => { root.reddit-subreddits-edited(text); }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: end;
+                                    Button {
+                                        text: root.reddit-busy ? "Waiting for browser…" : root.reddit-user == "" ? "Log in with Reddit" : "Log out";
+                                        primary: root.reddit-user == "";
+                                        enabled: !root.reddit-busy && root.reddit-client-id != "";
+                                        clicked => {
+                                            if (root.reddit-user == "") {
+                                                root.reddit-login();
+                                            } else {
+                                                root.reddit-logout();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 6px; }
+                        SectionTitle { text: "Auto-change wallpaper"; }
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        text: "Change the desktop wallpaper automatically";
+                                        font-size: 14px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        wrap: word-wrap;
+                                    }
+                                    Switch {
+                                        checked: root.auto-enabled;
+                                        toggled => { root.auto-toggled(self.checked); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    ComboBox {
+                                        model: ["Every 15 minutes", "Every 30 minutes", "Every hour", "Every 3 hours", "Every 12 hours", "Every day"];
+                                        current-index <=> root.auto-interval-index;
+                                        selected => { root.auto-changed(); }
+                                    }
+                                    Text {
+                                        text: "from";
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        model: ["Favorites", "Downloads", "New from selected sites"];
+                                        current-index <=> root.auto-pool-index;
+                                        selected => { root.auto-changed(); }
+                                    }
+                                }
+                                Text {
+                                    text: "Runs in the background (a systemd user timer), so it keeps going when FreePaper is closed and after restarts. Switching this off removes the timer.";
+                                    font-size: 12px;
+                                    opacity: 0.7;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Button {
+                                        text: "Change now";
+                                        clicked => { root.change-now(); }
+                                    }
+                                    Text {
+                                        text: root.auto-status;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        opacity: 0.8;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { height: 8px; }
+                    }
+                }
+            }
+        }
+    }
+}

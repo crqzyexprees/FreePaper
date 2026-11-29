@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FreePaper
+GenericName=Wallpaper Browser
+Comment=Browse, download and apply wallpapers on KDE Plasma
+Exec=FreePaper
+Icon=FreePaper
+Terminal=false
+Categories=Graphics;
+Keywords=wallpaper;background;desktop;unsplash;wallhaven;
+StartupWMClass=FreePaper

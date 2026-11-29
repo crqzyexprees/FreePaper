@@ -1,0 +1,143 @@
+//! Wallhaven public API: https://wallhaven.cc/help/api
+//! No key needed for SFW content. Limit is 45 requests/minute.
+
+use anyhow::Result;
+use serde::Deserialize;
+
+use super::{Page, Query, Sorting};
+use crate::model::Item;
+
+const API: &str = "https://wallhaven.cc/api/v1/search";
+
+#[derive(Deserialize)]
+struct Resp {
+    data: Vec<Wallpaper>,
+    meta: Meta,
+}
+
+#[derive(Deserialize)]
+struct Meta {
+    current_page: u32,
+    last_page: u32,
+    total: u64,
+    #[serde(default)]
+    seed: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Wallpaper {
+    id: String,
+    url: String,
+    path: String,
+    dimension_x: u32,
+    dimension_y: u32,
+    #[serde(default)]
+    file_size: u64,
+    #[serde(default)]
+    category: String,
+    thumbs: Thumbs,
+}
+
+#[derive(Deserialize)]
+struct Thumbs {
+    large: String,
+}
+
+fn sorting_params(s: Sorting) -> (&'static str, Option<&'static str>) {
+    match s {
+        Sorting::Relevance => ("relevance", None),
+        Sorting::Latest => ("date_added", None),
+        Sorting::TopMonth => ("toplist", Some("1M")),
+        Sorting::TopYear => ("toplist", Some("1y")),
+        Sorting::Views => ("views", None),
+        Sorting::Favorites => ("favorites", None),
+        Sorting::Random => ("random", None),
+        Sorting::Hot => ("hot", None),
+    }
+}
+
+pub fn build_url(q: &Query) -> Result<reqwest::Url> {
+    let [g, a, p] = q.categories;
+    let cats = if g || a || p {
+        format!("{}{}{}", g as u8, a as u8, p as u8)
+    } else {
+        "111".into()
+    };
+    let (sorting, top_range) = sorting_params(q.sorting);
+
+    let mut params: Vec<(&str, String)> = vec![
+        ("q", q.text.trim().to_string()),
+        ("categories", cats),
+        ("purity", "100".into()), // SFW only until there's an API-key setting
+        ("sorting", sorting.into()),
+        ("order", "desc".into()),
+        ("page", q.page.to_string()),
+    ];
+    if let Some(r) = top_range {
+        params.push(("topRange", r.into()));
+    }
+    if let Some(min) = &q.min_resolution {
+        params.push(("atleast", min.clone()));
+    }
+    if let Some(seed) = &q.cursor {
+        params.push(("seed", seed.clone()));
+    }
+    Ok(reqwest::Url::parse_with_params(API, &params)?)
+}
+
+pub async fn search(http: &reqwest::Client, q: &Query) -> Result<Page> {
+    let resp = http.get(build_url(q)?).send().await?;
+    let resp: Resp = super::check(resp).await?.json().await?;
+    Ok(Page {
+        items: resp
+            .data
+            .into_iter()
+            .map(|w| Item {
+                id: format!("wallhaven-{}", w.id),
+                source: "wallhaven".into(),
+                page_url: w.url,
+                full_url: w.path,
+                thumb_url: w.thumbs.large,
+                width: w.dimension_x,
+                height: w.dimension_y,
+                file_size: w.file_size,
+                category: w.category,
+                ..Item::default()
+            })
+            .collect(),
+        has_more: resp.meta.current_page < resp.meta.last_page,
+        total: Some(resp.meta.total),
+        cursor: resp.meta.seed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_has_expected_params() {
+        let q = Query {
+            text: " neon city ".into(),
+            sorting: Sorting::TopMonth,
+            categories: [true, false, true],
+            min_resolution: Some("2560x1440".into()),
+            page: 3,
+            cursor: None,
+        };
+        let url = build_url(&q).unwrap().to_string();
+        assert!(url.contains("q=neon+city"), "{url}");
+        assert!(url.contains("categories=101"));
+        assert!(url.contains("sorting=toplist"));
+        assert!(url.contains("topRange=1M"));
+        assert!(url.contains("atleast=2560x1440"));
+        assert!(url.contains("page=3"));
+        assert!(url.contains("purity=100"));
+    }
+
+    #[test]
+    fn no_categories_means_all() {
+        let q = Query { categories: [false; 3], ..Query::default() };
+        assert!(build_url(&q).unwrap().to_string().contains("categories=111"));
+    }
+}
