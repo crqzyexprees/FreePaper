@@ -96,6 +96,22 @@ export global Theme {
 }
 
 // Shared motion so everything moves the same way.
+export struct CollectionRow {
+    id: int,
+    name: string,
+    count: int,
+}
+
+export struct ThemeSwatch {
+    name: string,
+    bg: color,
+    surface: color,
+    line: color,
+    text: color,
+    primary: color,
+    accent: color,
+}
+
 global Motion {
     out property <duration> fast: 120ms;
     out property <duration> normal: 220ms;
@@ -160,8 +176,8 @@ component PaperButton {
 }
 
 component PaperSwitch {
-    in-out property <bool> checked;
-    callback toggled();
+    in property <bool> checked;
+    callback toggled(bool);
 
     width: 46px;
     height: 26px;
@@ -183,7 +199,7 @@ component PaperSwitch {
         width: 20px;
         height: 20px;
         border-radius: 10px;
-        background: Theme.surface-hi;
+        background: root.checked ? Theme.on-primary : Theme.surface-hi;
         drop-shadow-blur: 2px;
         drop-shadow-offset-y: 1px;
         drop-shadow-color: #00000040;
@@ -191,10 +207,7 @@ component PaperSwitch {
 
     TouchArea {
         mouse-cursor: pointer;
-        clicked => {
-            root.checked = !root.checked;
-            root.toggled();
-        }
+        clicked => { root.toggled(!root.checked); }
     }
 }
 
@@ -493,7 +506,7 @@ component SourceCard inherits Card {
                 alignment: center;
                 PaperSwitch {
                     checked: root.source.enabled;
-                    toggled => { root.toggled(self.checked); }
+                    toggled(on) => { root.toggled(on); }
                 }
             }
         }
@@ -517,6 +530,113 @@ component SourceCard inherits Card {
     }
 }
 
+// One line in the Library panel.
+component LibraryRow {
+    in property <string> text;
+    in property <string> detail;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 38px;
+
+    Rectangle {
+        border-radius: Theme.radius;
+        background: root.selected ? Theme.primary : ta.has-hover ? Theme.surface-hi : transparent;
+        animate background { duration: Motion.fast; }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        Text {
+            text: root.text;
+            color: root.selected ? Theme.on-primary : Theme.text;
+            font-size: 14px;
+            font-weight: root.selected ? 600 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        Text {
+            text: root.detail;
+            color: root.selected ? Theme.on-primary : Theme.muted;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// A small glyph you can click (✎ ✕).
+component GlyphButton {
+    in property <string> glyph;
+    in property <color> color: Theme.text-soft;
+    callback clicked();
+    width: 26px;
+    height: 26px;
+
+    Rectangle {
+        border-radius: 13px;
+        background: ta.has-hover ? Theme.line : transparent;
+    }
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.glyph;
+        color: root.color;
+        font-size: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A centred pop-up over a dimmed window.
+component Dialog inherits Rectangle {
+    in property <bool> open;
+    in property <length> card-width: 420px;
+    callback dismissed();
+
+    background: Theme.scrim;
+    opacity: root.open ? 1 : 0;
+    animate opacity { duration: Motion.normal; easing: ease-out; }
+    visible: self.opacity > 0.01;
+
+    TouchArea {
+        clicked => { root.dismissed(); }
+    }
+
+    Rectangle {
+        width: min(root.width - 32px, root.card-width);
+        height: min(root.height - 32px, inner.preferred-height);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (root.open ? 0px : 16px);
+        animate y { duration: Motion.slow; easing: ease-out; }
+        border-radius: Theme.radius + 3px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.line;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000070;
+
+        TouchArea { }
+
+        inner := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            @children
+        }
+    }
+}
+
 // ---------------------------------------------------------------- window
 
 export component AppWindow inherits Window {
@@ -532,7 +652,10 @@ export component AppWindow inherits Window {
 
     // Fluent widgets (search field, menus) follow the theme's light/dark.
     property <bool> dark: Theme.dark;
+    // what the desktop itself is set to, read before the theme takes over
+    out property <bool> system-dark;
     init => {
+        root.system-dark = Palette.color-scheme == ColorScheme.dark;
         Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light;
     }
     changed dark => {
@@ -604,10 +727,38 @@ export component AppWindow inherits Window {
     in property <string> reddit-status;
     in property <bool> reddit-enabled;
     in property <bool> reddit-busy;
-    in property <bool> auto-enabled;
-    in-out property <int> auto-interval-index: 2;
-    in-out property <int> auto-pool-index: 0;
-    in property <string> auto-status;
+    in-out property <bool> settings-advanced;
+    in property <bool> has-dark-pair;
+    in property <bool> video-plugin-ok;
+    in property <bool> start-in-tray;
+    in property <bool> tray-available;
+
+    // what the grid is showing when it isn't Browse
+    in property <string> view-title;
+    in-out property <bool> filters-open;
+    in-out property <int> media-index: 0; // 0 pictures, 1 videos
+
+    // library
+    in-out property <bool> library-open;
+    in property <[CollectionRow]> collections;
+    in property <int> current-collection: -1;
+    in property <bool> rotation-on;
+    in property <bool> rotation-paused;
+    in property <string> rotation-summary;
+    property <int> editing-collection: -1;
+    property <int> deleting-collection: -1;
+
+    // pop-ups
+    in property <bool> rotation-dialog-open;
+    in property <[string]> rotation-set-labels;
+    in-out property <int> rotation-set-index;
+    in-out property <string> rotation-interval-text: "30";
+    in-out property <int> rotation-unit-index; // 0 minutes, 1 hours
+    in property <string> rotation-dialog-error;
+    in property <bool> keep-dialog-open;
+    in property <bool> picker-open;
+    in property <bool> chooser-open;
+    in property <[ThemeSwatch]> swatches;
 
     // ---- callbacks into Rust ----
     callback search();
@@ -634,9 +785,25 @@ export component AppWindow inherits Window {
     callback reddit-create-app();
     callback reddit-login();
     callback reddit-logout();
-    callback auto-toggled(bool);
-    callback auto-changed();
-    callback change-now();
+    callback open-library();
+    callback library-pick(int, int); // view, collection id
+    callback collection-create(string);
+    callback collection-rename(int, string);
+    callback collection-delete(int);
+    callback collection-add-files();
+    callback collection-remove-current();
+    callback collection-move-current(int);
+    callback rotation-toggled(bool);
+    callback rotation-start();
+    callback rotation-cancel();
+    callback rotation-keep(bool);
+    callback open-picker();
+    callback close-picker();
+    callback picker-add(int);
+    callback picker-new(string);
+    callback theme-chosen(int);
+    callback open-plugin-page();
+    callback start-in-tray-toggled(bool);
 
     function maybe-load-more() {
         if (root.view == 0 && !root.busy && root.tiles.length > 0
@@ -692,35 +859,25 @@ export component AppWindow inherits Window {
 
             VerticalLayout {
                 alignment: center;
-                HorizontalLayout {
-                    spacing: 6px;
-                    PaperButton {
-                        text: "⟳ Refresh";
-                        selected: root.view == 0;
-                        // on the results tab it re-runs the search; elsewhere it returns to results
-                        clicked => {
-                            if (root.view == 0) {
-                                root.search();
-                            } else {
-                                root.switch-view(0);
-                            }
+                PaperButton {
+                    text: "⟳ Refresh";
+                    selected: root.view == 0;
+                    // in Browse it asks the sources again; elsewhere it returns to Browse
+                    clicked => {
+                        if (root.view == 0) {
+                            root.search();
+                        } else {
+                            root.switch-view(0);
                         }
                     }
-                    PaperButton {
-                        text: "Favorites";
-                        selected: root.view == 1;
-                        clicked => { root.switch-view(1); }
-                    }
-                    PaperButton {
-                        text: "Downloads";
-                        selected: root.view == 2;
-                        clicked => { root.switch-view(2); }
-                    }
-                    PaperButton {
-                        text: "History";
-                        selected: root.view == 3;
-                        clicked => { root.switch-view(3); }
-                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PaperButton {
+                    text: "▤ Library";
+                    selected: root.view != 0;
+                    clicked => { root.open-library(); }
                 }
             }
 
@@ -746,26 +903,44 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 alignment: center;
                 PaperButton {
-                    text: Theme.dark ? "☀" : "☾";
-                    clicked => { root.toggle-dark(); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                PaperButton {
                     text: "⚙ Settings";
                     clicked => { root.open-settings(); }
                 }
             }
         }
 
+        // Browse: filters stay folded away until asked for
         if root.view == 0: HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+            PaperButton {
+                text: root.filters-open ? "Filters ▴" : "Filters ▾";
+                clicked => { root.filters-open = !root.filters-open; }
+            }
+            Text {
+                text: root.source-labels[root.source-index] + "  ·  " + root.sorting-labels[root.sorting-index]
+                    + (root.media-index == 1 ? "  ·  Videos" : "")
+                    + (root.min-res-index > 0 ? "  ·  minimum resolution set" : "");
+                color: Theme.text-soft;
+                font-size: 13px;
+                vertical-alignment: center;
+                opacity: root.filters-open ? 0 : 1;
+                animate opacity { duration: Motion.fast; }
+            }
+        }
+
+        if root.view == 0 && root.filters-open: HorizontalLayout {
             spacing: 12px;
             alignment: start;
 
             ComboBox {
                 model: root.source-labels;
                 current-index <=> root.source-index;
+                selected => { root.search(); }
+            }
+            ComboBox {
+                model: ["Pictures", "Videos"];
+                current-index <=> root.media-index;
                 selected => { root.search(); }
             }
             ComboBox {
@@ -793,31 +968,34 @@ export component AppWindow inherits Window {
                 checked <=> root.cat-people;
                 toggled => { root.search(); }
             }
-            ComboBox {
-                model: ["Auto per row", "2 per row", "3 per row", "4 per row", "5 per row", "6 per row"];
-                current-index <=> root.columns-index;
-                selected => { root.columns-changed(); }
-            }
         }
 
+        // Library views: what you're looking at, and how it's ordered
         if root.view != 0: HorizontalLayout {
             spacing: 10px;
-            alignment: start;
             Text {
-                text: "Sort by";
+                text: root.view-title;
                 font-family: Theme.heading-font;
+                font-size: 18px;
+                font-weight: 700;
+                color: Theme.text;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            if root.view == 4: PaperButton {
+                text: "＋ Add files";
+                clicked => { root.collection-add-files(); }
+            }
+            if root.view != 4: Text {
+                text: "Sort by";
                 color: Theme.text;
                 vertical-alignment: center;
             }
-            ComboBox {
-                model: ["New", "Old", "Hot — most used", "Best — highest resolution", "Random", "By site"];
+            if root.view != 4: ComboBox {
+                model: ["New", "Old", "Hot — most used", "Best — highest resolution", "Random", "By source"];
                 current-index <=> root.local-sort-index;
                 selected => { root.local-sort-changed(); }
-            }
-            ComboBox {
-                model: ["Auto per row", "2 per row", "3 per row", "4 per row", "5 per row", "6 per row"];
-                current-index <=> root.columns-index;
-                selected => { root.columns-changed(); }
             }
         }
 
@@ -1149,12 +1327,28 @@ export component AppWindow inherits Window {
                         text: root.preview-favorite ? "♥ Favorited" : "♡ Favorite";
                         clicked => { root.toggle-favorite(root.preview-id); }
                     }
-                    PaperButton {
+                    if root.view != 4: PaperButton {
                         text: root.downloading ? "Downloading…" : root.preview-downloaded ? "✓ Downloaded" : "⤓ Download";
                         enabled: !root.downloading && !root.preview-downloaded;
                         clicked => { root.download-preview(); }
                     }
                     PaperButton {
+                        text: "＋ Collection";
+                        clicked => { root.open-picker(); }
+                    }
+                    if root.view == 4: PaperButton {
+                        text: "◀";
+                        clicked => { root.collection-move-current(-1); }
+                    }
+                    if root.view == 4: PaperButton {
+                        text: "▶";
+                        clicked => { root.collection-move-current(1); }
+                    }
+                    if root.view == 4: PaperButton {
+                        text: "Remove";
+                        clicked => { root.collection-remove-current(); }
+                    }
+                    if root.view != 4: PaperButton {
                         text: "Open page ↗";
                         clicked => { root.open-in-browser(); }
                     }
@@ -1173,7 +1367,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    // ---- settings panel ----
+    // ---- settings: slides in from the right ----
     Rectangle {
         x: 0;
         y: 0;
@@ -1185,23 +1379,22 @@ export component AppWindow inherits Window {
         visible: self.opacity > 0.01;
 
         TouchArea {
-            width: 100%;
-            height: 100%;
             clicked => { root.close-settings(); }
         }
 
         Rectangle {
-            width: min(parent.width - 32px, 780px);
-            height: parent.height - 40px;
-            x: (parent.width - self.width) / 2;
-            y: 20px + (root.settings-open ? 0px : 24px);
-            animate y { duration: Motion.slow; easing: ease-out; }
-            border-radius: Theme.radius + 3px;
+            width: min(parent.width - 40px, root.settings-advanced ? 640px : 440px);
+            animate width { duration: Motion.normal; easing: ease-out; }
+            height: parent.height;
+            x: parent.width - (root.settings-open ? self.width : 0px);
+            animate x { duration: Motion.slow; easing: ease-out; }
             background: Theme.surface;
-            border-width: 1px;
-            border-color: Theme.line;
-            drop-shadow-blur: 24px;
-            drop-shadow-color: #00000070;
+
+            Rectangle {
+                x: 0;
+                width: 1px;
+                background: Theme.line;
+            }
 
             TouchArea { } // keep clicks inside the panel from closing it
 
@@ -1211,13 +1404,15 @@ export component AppWindow inherits Window {
 
                 HorizontalLayout {
                     spacing: 10px;
-                    Image {
-                        source: @image-url("logo.png");
-                        width: 34px;
-                        height: 34px;
+                    if root.settings-advanced: VerticalLayout {
+                        alignment: center;
+                        PaperButton {
+                            text: "‹ Back";
+                            clicked => { root.settings-advanced = false; }
+                        }
                     }
                     Text {
-                        text: "Settings";
+                        text: root.settings-advanced ? "Advanced" : "Settings";
                         font-family: Theme.heading-font;
                         font-size: 24px;
                         font-weight: 700;
@@ -1237,7 +1432,133 @@ export component AppWindow inherits Window {
 
                 DashedRule { }
 
-                settings-scroll := ScrollView {
+                // quick level: everyday choices
+                if !root.settings-advanced: VerticalLayout {
+                    vertical-stretch: 1;
+                    alignment: start;
+                    spacing: 12px;
+
+                    Card {
+                        HorizontalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            Text {
+                                text: "Wallpapers per row";
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            ComboBox {
+                                model: ["Auto", "2", "3", "4", "5", "6"];
+                                current-index <=> root.columns-index;
+                                selected => { root.columns-changed(); }
+                            }
+                        }
+                    }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text {
+                                    text: "Theme";
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                ComboBox {
+                                    model: root.theme-names;
+                                    current-index <=> root.theme-index;
+                                    selected => { root.theme-selected(); }
+                                }
+                            }
+                            // only themes that have both forms get the switch
+                            if root.has-dark-pair: HorizontalLayout {
+                                spacing: 12px;
+                                Text {
+                                    text: "Dark mode";
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                PaperSwitch {
+                                    checked: Theme.dark;
+                                    toggled => { root.toggle-dark(); }
+                                }
+                            }
+                        }
+                    }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text {
+                                    text: "Show NSFW results (18+)";
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                PaperSwitch {
+                                    checked: root.show-nsfw;
+                                    toggled(on) => { root.nsfw-toggled(on); }
+                                }
+                            }
+                            Note {
+                                text: "Off by default. Only Wallhaven (with your own API key) and Reddit (if your account allows it) have NSFW results; every other source is always safe-for-work.";
+                            }
+                        }
+                    }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Animated wallpapers";
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: root.video-plugin-ok ? "● Ready" : "Needs a plugin";
+                                    font-size: 12px;
+                                    color: root.video-plugin-ok ? Theme.ok : Theme.accent;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Note {
+                                text: root.video-plugin-ok
+                                    ? "Videos and GIFs can be set as the wallpaper."
+                                    : "Plasma can't show videos or GIFs on its own. Install the free “Smart Video Wallpaper Reborn” plugin once, and FreePaper will use it. Until then, animated wallpapers are marked ▶ and skipped by the Rotation.";
+                            }
+                            if !root.video-plugin-ok: HorizontalLayout {
+                                alignment: start;
+                                PaperButton {
+                                    text: "How to install ↗";
+                                    clicked => { root.open-plugin-page(); }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+                        PaperButton {
+                            text: "Advanced — sources, API keys, startup ›";
+                            clicked => { root.settings-advanced = true; }
+                        }
+                    }
+                }
+
+                // deeper level: set once, rarely touched
+                if root.settings-advanced: settings-scroll := ScrollView {
                     vertical-stretch: 1;
 
                     VerticalLayout {
@@ -1245,39 +1566,9 @@ export component AppWindow inherits Window {
                         padding-right: 12px;
                         spacing: 12px;
 
-                        SectionTitle { text: "Appearance"; }
-                        Card {
-                            HorizontalLayout {
-                                padding: 14px;
-                                spacing: 12px;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    spacing: 3px;
-                                    Text {
-                                        text: "Theme";
-                                        font-size: 14px;
-                                        color: Theme.text;
-                                    }
-                                    Note {
-                                        text: "Art-style looks for the whole app. ☾ / ☀ in the top bar switches between light and dark.";
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    ComboBox {
-                                        model: root.theme-names;
-                                        current-index <=> root.theme-index;
-                                        selected => { root.theme-selected(); }
-                                    }
-                                }
-                            }
-                        }
-
-                        Rectangle { height: 4px; }
-                        DashedRule { }
-                        SectionTitle { text: "Wallpaper sites"; }
+                        SectionTitle { text: "Sources"; }
                         Note {
-                            text: "Switch on the sites you want. “All selected sites” in Browse searches every site that's on and ready. API keys are free and stay on this device.";
+                            text: "Switch on the sources you want. “All selected sources” searches every source that's on and ready. API keys are free and stay on this device.";
                         }
 
                         for row[i] in root.source-rows: SourceCard {
@@ -1323,7 +1614,7 @@ export component AppWindow inherits Window {
                                         alignment: center;
                                         PaperSwitch {
                                             checked: root.reddit-enabled;
-                                            toggled => { root.reddit-toggled(self.checked); }
+                                            toggled(on) => { root.reddit-toggled(on); }
                                         }
                                     }
                                 }
@@ -1373,9 +1664,10 @@ export component AppWindow inherits Window {
                             }
                         }
 
+
                         Rectangle { height: 4px; }
                         DashedRule { }
-                        SectionTitle { text: "Content"; }
+                        SectionTitle { text: "Startup"; }
                         Card {
                             VerticalLayout {
                                 padding: 14px;
@@ -1383,88 +1675,20 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 12px;
                                     Text {
-                                        text: "Show NSFW results (18+)";
-                                        font-size: 14px;
+                                        text: "Start in the tray at login";
                                         color: Theme.text;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
                                     }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        PaperSwitch {
-                                            checked: root.show-nsfw;
-                                            toggled => { root.nsfw-toggled(self.checked); }
-                                        }
+                                    PaperSwitch {
+                                        checked: root.start-in-tray;
+                                        toggled(on) => { root.start-in-tray-toggled(on); }
                                     }
                                 }
                                 Note {
-                                    text: "Off by default. Every site works without it. NSFW results only come from Wallhaven (needs your API key above) and Reddit (if your account allows it); the other sites are always safe-for-work. Auto-change always stays safe-for-work.";
-                                }
-                            }
-                        }
-
-                        Rectangle { height: 4px; }
-                        DashedRule { }
-                        SectionTitle { text: "Auto-change wallpaper"; }
-                        Card {
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
-
-                                HorizontalLayout {
-                                    spacing: 12px;
-                                    Text {
-                                        text: "Change the desktop wallpaper automatically";
-                                        font-size: 14px;
-                                        color: Theme.text;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                        wrap: word-wrap;
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        PaperSwitch {
-                                            checked: root.auto-enabled;
-                                            toggled => { root.auto-toggled(self.checked); }
-                                        }
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    alignment: start;
-                                    ComboBox {
-                                        model: ["Every 15 minutes", "Every 30 minutes", "Every hour", "Every 3 hours", "Every 12 hours", "Every day"];
-                                        current-index <=> root.auto-interval-index;
-                                        selected => { root.auto-changed(); }
-                                    }
-                                    Text {
-                                        text: "from";
-                                        color: Theme.text;
-                                        vertical-alignment: center;
-                                    }
-                                    ComboBox {
-                                        model: ["Favorites", "Downloads", "New from selected sites"];
-                                        current-index <=> root.auto-pool-index;
-                                        selected => { root.auto-changed(); }
-                                    }
-                                }
-                                Note {
-                                    text: "Runs in the background (a systemd user timer), so it keeps going when FreePaper is closed and after restarts. Switching this off removes the timer.";
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    PaperButton {
-                                        text: "Change now";
-                                        clicked => { root.change-now(); }
-                                    }
-                                    Text {
-                                        text: root.auto-status;
-                                        font-size: 12px;
-                                        color: Theme.text-soft;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                        overflow: elide;
-                                    }
+                                    text: root.tray-available
+                                        ? "Closing the window keeps FreePaper in the tray; choose Quit there to stop it. The Rotation runs with or without this."
+                                        : "This desktop has no system tray right now, so closing the window quits FreePaper.";
                                 }
                             }
                         }
@@ -1472,6 +1696,430 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+        }
+    }
+
+    // ---- library: slides in from the left ----
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: Theme.scrim;
+        opacity: root.library-open ? 1 : 0;
+        animate opacity { duration: Motion.normal; easing: ease-out; }
+        visible: self.opacity > 0.01;
+
+        TouchArea {
+            clicked => { root.library-open = false; }
+        }
+
+        Rectangle {
+            width: min(parent.width - 40px, 340px);
+            height: parent.height;
+            x: root.library-open ? 0px : -self.width;
+            animate x { duration: Motion.slow; easing: ease-out; }
+            background: Theme.surface;
+
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                background: Theme.line;
+            }
+
+            TouchArea { }
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                Text {
+                    text: "Library";
+                    font-family: Theme.heading-font;
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+
+                Card {
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: "Rotation";
+                                font-family: Theme.heading-font;
+                                font-size: 15px;
+                                font-weight: 700;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            PaperSwitch {
+                                checked: root.rotation-on;
+                                toggled(on) => { root.rotation-toggled(on); }
+                            }
+                        }
+                        Note { text: root.rotation-summary; }
+                    }
+                }
+
+                DashedRule { }
+
+                LibraryRow {
+                    text: "♥  Favorites";
+                    selected: root.view == 1;
+                    clicked => { root.library-pick(1, -1); }
+                }
+                LibraryRow {
+                    text: "⤓  Downloads";
+                    selected: root.view == 2;
+                    clicked => { root.library-pick(2, -1); }
+                }
+                LibraryRow {
+                    text: "↺  History";
+                    selected: root.view == 3;
+                    clicked => { root.library-pick(3, -1); }
+                }
+
+                DashedRule { }
+
+                SectionTitle { text: "Collections"; }
+                if root.collections.length == 0: Note {
+                    text: "Hand-picked groups of wallpapers. Make one below, then use “＋ Collection” on any wallpaper.";
+                }
+
+                coll-scroll := ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        width: coll-scroll.visible-width;
+                        alignment: start;
+                        spacing: 2px;
+
+                        for c in root.collections: HorizontalLayout {
+                            spacing: 2px;
+
+                            if root.editing-collection != c.id: LibraryRow {
+                                horizontal-stretch: 1;
+                                text: c.name;
+                                detail: c.count;
+                                selected: root.view == 4 && root.current-collection == c.id;
+                                clicked => { root.library-pick(4, c.id); }
+                            }
+                            if root.editing-collection == c.id: LineEdit {
+                                horizontal-stretch: 1;
+                                text: c.name;
+                                accepted(text) => {
+                                    root.collection-rename(c.id, text);
+                                    root.editing-collection = -1;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                GlyphButton {
+                                    glyph: root.editing-collection == c.id ? "↩" : "✎";
+                                    clicked => {
+                                        root.deleting-collection = -1;
+                                        root.editing-collection = root.editing-collection == c.id ? -1 : c.id;
+                                    }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                // first click arms it, second click deletes
+                                GlyphButton {
+                                    glyph: root.deleting-collection == c.id ? "?" : "✕";
+                                    color: root.deleting-collection == c.id ? Theme.accent : Theme.text-soft;
+                                    clicked => {
+                                        if (root.deleting-collection == c.id) {
+                                            root.collection-delete(c.id);
+                                            root.deleting-collection = -1;
+                                        } else {
+                                            root.deleting-collection = c.id;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.deleting-collection >= 0: Note {
+                    text: "Click ? again to delete that collection. The wallpapers themselves stay.";
+                    color: Theme.accent;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    new-coll := LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "New collection name";
+                        accepted(text) => {
+                            root.collection-create(text);
+                            self.text = "";
+                        }
+                    }
+                    PaperButton {
+                        text: "＋ New";
+                        enabled: new-coll.text != "";
+                        clicked => {
+                            root.collection-create(new-coll.text);
+                            new-coll.text = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- pop-up: add the previewed wallpaper to a collection ----
+    Dialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        open: root.picker-open;
+        card-width: 380px;
+        dismissed => { root.close-picker(); }
+
+        SectionTitle { text: "Add to collection"; }
+        if root.collections.length == 0: Note { text: "No collections yet — name your first one below."; }
+        for c in root.collections: LibraryRow {
+            text: c.name;
+            detail: c.count;
+            clicked => { root.picker-add(c.id); }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            picker-name := LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: "New collection…";
+                accepted(text) => {
+                    root.picker-new(text);
+                    self.text = "";
+                }
+            }
+            PaperButton {
+                text: "Create & add";
+                primary: true;
+                enabled: picker-name.text != "";
+                clicked => {
+                    root.picker-new(picker-name.text);
+                    picker-name.text = "";
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            PaperButton {
+                text: "Close";
+                clicked => { root.close-picker(); }
+            }
+        }
+    }
+
+    // ---- pop-up: turning the Rotation on ----
+    Dialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        open: root.rotation-dialog-open;
+        dismissed => { root.rotation-cancel(); }
+
+        SectionTitle { text: "Start Rotation"; }
+        Note { text: "The desktop will cycle through the wallpapers you choose here. Switch it off and your wallpaper stays exactly as you set it."; }
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: "Cycle through";
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+            ComboBox {
+                horizontal-stretch: 1;
+                model: root.rotation-set-labels;
+                current-index <=> root.rotation-set-index;
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: "Change every";
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+            LineEdit {
+                width: 80px;
+                input-type: number;
+                text <=> root.rotation-interval-text;
+            }
+            ComboBox {
+                model: ["minutes", "hours"];
+                current-index <=> root.rotation-unit-index;
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Note { text: "Anything from 15 minutes to 24 hours."; }
+        if root.rotation-dialog-error != "": Note {
+            text: root.rotation-dialog-error;
+            color: Theme.accent;
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            PaperButton {
+                text: "Cancel";
+                clicked => { root.rotation-cancel(); }
+            }
+            PaperButton {
+                text: "Start";
+                primary: true;
+                clicked => { root.rotation-start(); }
+            }
+        }
+    }
+
+    // ---- pop-up: applied a Rotation member by hand ----
+    Dialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        open: root.keep-dialog-open;
+        dismissed => { root.rotation-keep(true); }
+
+        SectionTitle { text: "Keep Rotation on?"; }
+        Note { text: "This wallpaper is part of your Rotation. Keep it on and the Rotation carries on from here; switch it off and this wallpaper stays."; }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            PaperButton {
+                text: "Switch it off";
+                clicked => { root.rotation-keep(false); }
+            }
+            PaperButton {
+                text: "Keep it on";
+                primary: true;
+                clicked => { root.rotation-keep(true); }
+            }
+        }
+    }
+
+    // ---- first launch: choose your look ----
+    Dialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        open: root.chooser-open;
+        card-width: 700px;
+        dismissed => { root.theme-chosen(-1); }
+
+        Text {
+            text: "Choose your look";
+            font-family: Theme.heading-font;
+            font-size: 24px;
+            font-weight: 700;
+            color: Theme.text;
+        }
+        Note { text: "These are all the looks FreePaper has. Pick one to start with — you can change it any time in Settings."; }
+
+        Rectangle {
+            property <int> cols: self.width > 560px ? 3 : 2;
+            property <length> gap: 10px;
+            property <length> cell-w: (self.width - self.gap * (self.cols - 1)) / self.cols;
+            property <length> cell-h: 96px;
+            height: ceil(root.swatches.length / self.cols) * (self.cell-h + self.gap) - self.gap;
+
+            for sw[i] in root.swatches: Rectangle {
+                x: mod(i, parent.cols) * (parent.cell-w + parent.gap);
+                y: floor(i / parent.cols) * (parent.cell-h + parent.gap);
+                width: parent.cell-w;
+                height: parent.cell-h;
+                border-radius: 8px;
+                background: sw.bg;
+                border-width: sw-ta.has-hover ? 3px : 1px;
+                border-color: sw-ta.has-hover ? sw.primary : sw.line;
+
+                Rectangle {
+                    x: 10px;
+                    y: 10px;
+                    width: parent.width - 20px;
+                    height: 44px;
+                    border-radius: 5px;
+                    background: sw.surface;
+                    border-width: 1px;
+                    border-color: sw.line;
+
+                    Rectangle {
+                        x: 8px;
+                        y: 12px;
+                        width: 46px;
+                        height: 20px;
+                        border-radius: 4px;
+                        background: sw.primary;
+                    }
+                    Rectangle {
+                        x: 60px;
+                        y: 12px;
+                        width: 20px;
+                        height: 20px;
+                        border-radius: 10px;
+                        background: sw.accent;
+                    }
+                }
+                Text {
+                    x: 10px;
+                    y: 62px;
+                    width: parent.width - 20px;
+                    text: sw.name;
+                    color: sw.text;
+                    font-size: 13px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                sw-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.theme-chosen(i); }
+                }
+            }
+        }
+    }
+}
+
+// The tray icon: a remote control, never required for the Rotation to run.
+export component Tray inherits SystemTrayIcon {
+    in property <bool> rotation-on;
+    in property <bool> paused;
+    callback open();
+    callback next();
+    callback toggle-pause();
+    callback quit();
+
+    icon: @image-url("logo.png");
+    tooltip: "FreePaper";
+    title: "FreePaper";
+    clicked => { root.open(); }
+
+    Menu {
+        MenuItem {
+            title: "Open FreePaper";
+            activated => { root.open(); }
+        }
+        if root.rotation-on: MenuItem {
+            title: "Next wallpaper";
+            activated => { root.next(); }
+        }
+        if root.rotation-on: MenuItem {
+            title: root.paused ? "Resume Rotation" : "Pause Rotation";
+            activated => { root.toggle-pause(); }
+        }
+        MenuItem {
+            title: "Quit";
+            activated => { root.quit(); }
         }
     }
 }

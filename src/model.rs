@@ -34,7 +34,22 @@ impl Item {
         if self.preview_url.is_empty() { &self.full_url } else { &self.preview_url }
     }
 
+    /// A GIF or video rather than a still picture.
+    pub fn is_animated(&self) -> bool {
+        is_animated_ext(url_ext(&self.full_url))
+    }
+
+    /// A file the person added from their own disk (nothing to download).
+    pub fn local_path(&self) -> Option<&std::path::Path> {
+        self.full_url.strip_prefix("file://").map(std::path::Path::new)
+    }
+
     pub fn label(&self) -> String {
+        let s = self.label_plain();
+        if self.is_animated() { format!("▶ {s}") } else { s }
+    }
+
+    fn label_plain(&self) -> String {
         let mut s = if self.width > 0 {
             format!("{}×{}", self.width, self.height)
         } else {
@@ -57,6 +72,13 @@ impl Item {
         }
         parts.join("  ·  ")
     }
+}
+
+pub const VIDEO_EXTS: [&str; 5] = ["mp4", "webm", "mkv", "mov", "m4v"];
+
+pub fn is_animated_ext(ext: &str) -> bool {
+    let ext = ext.to_ascii_lowercase();
+    ext == "gif" || VIDEO_EXTS.contains(&ext.as_str())
 }
 
 /// File extension from a URL path, defaulting to `jpg`.
@@ -89,6 +111,16 @@ mod tests {
         assert_eq!(url_ext("https://w.wallhaven.cc/full/yj/wallhaven-yjzykg.jpg"), "jpg");
         assert_eq!(url_ext("https://x/y/z.png?size=2"), "png");
         assert_eq!(url_ext("https://x/y/noext"), "jpg");
+    }
+
+    #[test]
+    fn animated_and_local() {
+        let gif = Item { full_url: "file:///home/u/a.GIF".into(), ..Item::default() };
+        assert!(gif.is_animated());
+        assert_eq!(gif.local_path(), Some(std::path::Path::new("/home/u/a.GIF")));
+        let jpg = Item { full_url: "https://x/a.jpg".into(), ..Item::default() };
+        assert!(!jpg.is_animated() && jpg.local_path().is_none());
+        assert!(Item { full_url: "https://x/v.mp4?dl=1".into(), ..Item::default() }.label().starts_with('▶'));
     }
 
     #[test]

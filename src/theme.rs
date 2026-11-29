@@ -16,21 +16,31 @@ const GRID: i32 = 4;
 pub struct ThemeDef {
     pub id: &'static str,
     pub name: &'static str,
-    /// The light/dark counterpart used by the ☾/☀ button.
-    pub pair: &'static str,
+    /// The light/dark counterpart, for themes that have both forms.
+    pub pair: Option<&'static str>,
     pub look: fn() -> Look,
 }
 
-pub const DEFAULT: &str = "rustic";
+/// Used when nothing was chosen on first launch; `simple_for` picks light or dark.
+pub const DEFAULT: &str = "simple";
+/// What installs from before the theme chooser were using.
+pub const LEGACY_DEFAULT: &str = "rustic";
+
+/// Simple, in the form matching the system's light/dark setting.
+pub fn simple_for(system_dark: bool) -> &'static str {
+    if system_dark { "simple-dark" } else { "simple" }
+}
 
 pub const THEMES: &[ThemeDef] = &[
-    ThemeDef { id: "rustic", name: "Rustic Paper", pair: "rustic-night", look: rustic },
-    ThemeDef { id: "rustic-night", name: "Rustic Night (dark)", pair: "rustic", look: rustic_night },
-    ThemeDef { id: "steel", name: "Steel Titan — mecha", pair: "rustic", look: steel },
-    ThemeDef { id: "amber-void", name: "Amber Void — deep space", pair: "rustic", look: amber_void },
-    ThemeDef { id: "gothic", name: "Crimson Gothic — demon hunter", pair: "rustic", look: gothic },
-    ThemeDef { id: "neon", name: "Neon Night — cyberpunk", pair: "rustic", look: neon },
-    ThemeDef { id: "wilds", name: "Machine Wilds — primal frontier", pair: "rustic", look: wilds },
+    ThemeDef { id: "simple", name: "Simple", pair: Some("simple-dark"), look: simple },
+    ThemeDef { id: "simple-dark", name: "Simple Dark", pair: Some("simple"), look: simple_dark },
+    ThemeDef { id: "rustic", name: "Rustic Paper", pair: Some("rustic-night"), look: rustic },
+    ThemeDef { id: "rustic-night", name: "Rustic Night", pair: Some("rustic"), look: rustic_night },
+    ThemeDef { id: "steel", name: "Steel Titan — mecha", pair: None, look: steel },
+    ThemeDef { id: "amber-void", name: "Amber Void — deep space", pair: None, look: amber_void },
+    ThemeDef { id: "gothic", name: "Crimson Gothic — demon hunter", pair: None, look: gothic },
+    ThemeDef { id: "neon", name: "Neon Night — cyberpunk", pair: None, look: neon },
+    ThemeDef { id: "wilds", name: "Machine Wilds — primal frontier", pair: None, look: wilds },
 ];
 
 pub fn index_of(id: &str) -> usize {
@@ -50,6 +60,69 @@ fn ca(rgba: u32) -> Color {
 }
 fn font(name: &str) -> SharedString {
     name.into()
+}
+
+/// Plain and quiet: no texture, system-like greys, one blue accent.
+fn simple() -> Look {
+    Look {
+        dark: false,
+        bg: c(0xF3F4F6),
+        surface: c(0xFFFFFF),
+        surface_hi: c(0xFFFFFF),
+        line: c(0xD5D9DF),
+        text: c(0x1D2129),
+        text_soft: c(0x535B68),
+        muted: c(0x8A919C),
+        primary: c(0x2563EB),
+        primary_hi: c(0x3B78F5),
+        on_primary: c(0xFFFFFF),
+        accent: c(0x2563EB),
+        accent_hi: c(0x3B78F5),
+        on_accent: c(0xFFFFFF),
+        ok: c(0x15803D),
+        backdrop: ca(0x0B0D10F2),
+        shadow: ca(0x00000022),
+        placeholder: c(0xE1E4E9),
+        switch_off: c(0xC3C8D0),
+        disabled: c(0xE5E7EB),
+        scrim: ca(0x0B0D1080),
+        heading_font: font("Noto Sans"),
+        body_font: font("Noto Sans"),
+        texture: PAPER,
+        texture_opacity: 0.0,
+        radius: 8.0,
+    }
+}
+
+fn simple_dark() -> Look {
+    Look {
+        dark: true,
+        bg: c(0x17191D),
+        surface: c(0x22252B),
+        surface_hi: c(0x2B2F36),
+        line: c(0x3A3F48),
+        text: c(0xE8EAED),
+        text_soft: c(0xAEB4BE),
+        muted: c(0x7C8490),
+        primary: c(0x4F8CFF),
+        primary_hi: c(0x6BA0FF),
+        on_primary: c(0x0B1220),
+        accent: c(0x4F8CFF),
+        accent_hi: c(0x6BA0FF),
+        on_accent: c(0x0B1220),
+        ok: c(0x5FCB85),
+        backdrop: ca(0x08090BF2),
+        shadow: ca(0x00000066),
+        placeholder: c(0x2B2F36),
+        switch_off: c(0x3A3F48),
+        disabled: c(0x2A2D33),
+        scrim: ca(0x05060899),
+        heading_font: font("Noto Sans"),
+        body_font: font("Noto Sans"),
+        texture: PAPER,
+        texture_opacity: 0.0,
+        radius: 8.0,
+    }
 }
 
 fn rustic() -> Look {
@@ -284,9 +357,14 @@ mod tests {
         let ids: std::collections::HashSet<_> = THEMES.iter().map(|t| t.id).collect();
         assert_eq!(ids.len(), THEMES.len());
         for t in THEMES {
-            assert!(ids.contains(t.pair), "{} pairs with missing {}", t.id, t.pair);
+            if let Some(pair) = t.pair {
+                assert_eq!(get(pair).pair, Some(t.id), "{} and {} must pair with each other", t.id, pair);
+                assert_ne!((t.look)().dark, (get(pair).look)().dark);
+            }
         }
         assert_eq!(get("nope").id, DEFAULT);
+        assert!((get(simple_for(true)).look)().dark && !(get(simple_for(false)).look)().dark);
+        assert!(ids.contains(LEGACY_DEFAULT));
     }
 
     #[test]

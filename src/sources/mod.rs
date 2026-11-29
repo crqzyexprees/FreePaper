@@ -7,6 +7,7 @@ pub mod pexels;
 pub mod pixabay;
 pub mod reddit;
 pub mod unsplash;
+pub mod videos;
 pub mod wallhaven;
 pub mod wallpaperscraft;
 
@@ -106,7 +107,7 @@ impl SourceKind {
         match self {
             SourceKind::Wallhaven => "NSFW: needs your free Wallhaven API key (wallhaven.cc → Settings → Account → API Key).",
             SourceKind::Reddit => "NSFW: shows NSFW posts only if your Reddit account allows them.",
-            _ => "SFW only — this site doesn't offer NSFW content.",
+            _ => "SFW only — this source doesn't offer NSFW content.",
         }
     }
 
@@ -131,6 +132,11 @@ impl SourceKind {
     /// Whether the General/Anime/People filter applies.
     pub fn has_categories(self) -> bool {
         self == SourceKind::Wallhaven
+    }
+
+    /// Offers video wallpapers as well as pictures.
+    pub fn has_videos(self) -> bool {
+        matches!(self, SourceKind::Pexels | SourceKind::Pixabay)
     }
 }
 
@@ -190,6 +196,8 @@ pub struct Query {
     pub cursor: Option<String>,
     /// The user opted in to NSFW results (18+) in Settings.
     pub nsfw: bool,
+    /// Look for video wallpapers instead of pictures.
+    pub videos: bool,
 }
 
 impl Default for Query {
@@ -202,6 +210,7 @@ impl Default for Query {
             page: 1,
             cursor: None,
             nsfw: false,
+            videos: false,
         }
     }
 }
@@ -232,6 +241,9 @@ pub async fn search(kind: SourceKind, http: &reqwest::Client, creds: &Creds, q: 
     let key = || creds.key.as_deref().context("no API key — add one in Settings");
     let fut = async {
         match kind {
+            SourceKind::Pexels if q.videos => videos::pexels(http, key()?, q).await,
+            SourceKind::Pixabay if q.videos => videos::pixabay(http, key()?, q).await,
+            _ if q.videos => Ok(Page::empty()),
             SourceKind::Wallhaven => wallhaven::search(http, creds.key.as_deref(), q).await,
             SourceKind::Unsplash => unsplash::search(http, key()?, q).await,
             SourceKind::Pexels => pexels::search(http, key()?, q).await,

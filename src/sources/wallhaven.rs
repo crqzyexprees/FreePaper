@@ -138,6 +138,7 @@ mod tests {
             page: 3,
             cursor: None,
             nsfw: false,
+            videos: false,
         };
         let url = build_url(&q, None).unwrap().to_string();
         assert!(url.contains("q=neon+city"), "{url}");

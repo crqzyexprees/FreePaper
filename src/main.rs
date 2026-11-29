@@ -9,7 +9,7 @@
 //!   generation counter, so results from a superseded search are dropped.
 //!
 //! `FreePaper --next` runs headless (no window) and applies the next wallpaper;
-//! the auto-change systemd timer calls it.
+//! the Rotation's systemd timer calls it. `FreePaper --tray` starts hidden in the tray.
 
 #![allow(non_snake_case)] // the crate is named "FreePaper"
 
@@ -23,6 +23,7 @@ mod plasma;
 mod sources;
 mod store;
 mod theme;
+mod library;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -34,7 +35,7 @@ use std::time::Duration;
 use anyhow::Result;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 
-use config::{Config, INTERVALS_MIN, Pool};
+use config::{Config, Pool};
 use model::{Item, url_ext};
 use sources::{Auth, MIN_RESOLUTIONS, Page, Query, Sorting, SourceKind, parse_resolution, reddit};
 
@@ -127,6 +128,14 @@ struct State {
     preview_generation: u64,
     /// Bumped on every hover-peek start/stop; stale peek loads are dropped.
     peek_generation: u64,
+    /// The Collection shown in view 4.
+    collection: Option<i64>,
+    /// A Rotation member was applied by hand; waiting for "keep on / switch off".
+    pending_keep: Option<String>,
+    /// Rotation pop-up rows → set (Favorites, Downloads, then each Collection).
+    rotation_choices: Vec<(Pool, Option<i64>)>,
+    /// A system tray exists, so closing the window hides instead of quitting.
+    tray_available: bool,
     applying: bool,
     downloading: bool,
     config: Config,
@@ -240,6 +249,17 @@ fn apply_theme(ui: &AppWindow, id: &str) {
     let def = theme::get(id);
     ui.global::<Theme>().set_look((def.look)());
     ui.set_theme_index(theme::index_of(def.id) as i32);
+    ui.set_has_dark_pair(def.pair.is_some());
+}
+
+/// Get `url` onto disk and say where it is: local files are used in place,
+/// everything else is downloaded to `cache` (unless already there).
+async fn fetch(http: &reqwest::Client, url: &str, cache: std::path::PathBuf, progress: impl FnMut(f32)) -> Result<std::path::PathBuf> {
+    if let Some(local) = url.strip_prefix("file://") {
+        return Ok(local.into());
+    }
+    net::download(http, url, &cache, progress).await?;
+    Ok(cache)
 }
 
 fn spawn_local(fut: impl Future<Output = ()> + 'static) {
@@ -259,6 +279,8 @@ struct App {
     ui: slint::Weak<AppWindow>,
     io: Arc<Io>,
     store: store::Store,
+    collections_model: Rc<VecModel<CollectionRow>>,
+    tray: RefCell<Option<Tray>>,
     state: RefCell<State>,
     settings_model: Rc<VecModel<SourceRow>>,
 }
@@ -321,7 +343,7 @@ impl App {
         let mut st = self.state.borrow_mut();
         let current = st.source_choices.get(ui.get_source_index() as usize).copied().flatten();
         let mut choices = vec![None];
-        let mut labels: Vec<SharedString> = vec!["All selected sites".into()];
+        let mut labels: Vec<SharedString> = vec!["All selected sources".into()];
         for kind in SourceKind::ALL {
             if st.config.is_enabled(kind) {
                 choices.push(Some(kind));
@@ -361,6 +383,8 @@ impl App {
                     .collect(),
             }
         };
+        let videos = ui.get_media_index() == 1;
+        let kinds: Vec<SourceKind> = kinds.into_iter().filter(|k| !videos || k.has_videos()).collect();
         ui.set_show_categories(match choice {
             Some(k) => k.has_categories(),
             None => kinds.contains(&SourceKind::Wallhaven),
@@ -378,6 +402,7 @@ impl App {
             page: 1,
             cursor: None,
             nsfw: self.state.borrow().config.show_nsfw,
+            videos,
         };
         let was_other_view = {
             let mut guard = self.state.borrow_mut();
@@ -392,8 +417,10 @@ impl App {
             self.show_view(0);
         }
         ui.set_scroll_y(0.0);
-        ui.set_empty_text(if kinds.is_empty() {
-            "No sites are switched on and ready — open ⚙ Settings to choose sites or add API keys.".into()
+        ui.set_empty_text(if kinds.is_empty() && videos {
+            "Videos come from Pexels and Pixabay — add a free API key for either under ⚙ Settings → Advanced.".into()
+        } else if kinds.is_empty() {
+            "No sources are switched on and ready — open ⚙ Settings to choose sources or add API keys.".into()
         } else {
             "No wallpapers found — try a different search, source, or resolution.".into()
         });
@@ -510,11 +537,11 @@ impl App {
             let id = item.id.clone();
             let io = self.io.clone();
             let fut = self.spawn_io(async move {
-                let path = io.paths.thumbs.join(format!("{}.{}", item.id, url_ext(&item.thumb_url)));
-                {
+                let cache = io.paths.thumbs.join(format!("{}.{}", item.id, url_ext(&item.thumb_url)));
+                let path = {
                     let _slot = io.thumb_slots.acquire().await?;
-                    net::download(&io.http, &item.thumb_url, &path, |_| {}).await?;
-                }
+                    fetch(&io.http, &item.thumb_url, cache, |_| {}).await?
+                };
                 tokio::task::spawn_blocking(move || imaging::load_scaled(&path, THUMB_MAX)).await?
             });
             let app = self.clone();
@@ -587,16 +614,35 @@ impl App {
             return;
         }
 
-        let (items, empty, noun) = match view {
-            1 => (self.store.favorites(), "No favorites yet — click ♡ on any wallpaper.", "favorite"),
-            2 => (self.store.downloads(), "No downloads yet — open a wallpaper and click ⤓ Download.", "download"),
+        let (items, empty, noun) = match (view, st.collection) {
+            (1, _) => (self.store.favorites(), "No favorites yet — click ♡ on any wallpaper.", "favorite"),
+            (2, _) => (self.store.downloads(), "No downloads yet — open a wallpaper and click ⤓ Download.", "download"),
+            (4, Some(id)) => (
+                self.store.collection_items(id),
+                "This collection is empty — open any wallpaper and click ＋ Collection, or use ＋ Add files.",
+                "wallpaper",
+            ),
             _ => (self.store.history(), "Nothing applied yet.", "wallpaper applied"),
         };
+        ui.set_view_title(
+            match view {
+                1 => "Favorites".to_string(),
+                2 => "Downloads".to_string(),
+                4 => {
+                    let all = self.store.collections().unwrap_or_default();
+                    all.iter().find(|c| Some(c.id) == st.collection).map(|c| c.name.clone()).unwrap_or_default()
+                }
+                _ => "History".to_string(),
+            }
+            .into(),
+        );
+        ui.set_current_collection(if view == 4 { st.collection.unwrap_or(-1) as i32 } else { -1 });
         let mut items = items.unwrap_or_else(|e| {
             eprintln!("loading list: {e:#}");
             Vec::new()
         });
-        let sort = LocalSort::from_index(ui.get_local_sort_index());
+        // a Collection keeps the order the person arranged
+        let sort = if view == 4 { LocalSort::New } else { LocalSort::from_index(ui.get_local_sort_index()) };
         let counts = if sort == LocalSort::Hot { self.store.apply_counts().unwrap_or_default() } else { Default::default() };
         sort_local(&mut items, sort, &counts);
         let count = items.len();
@@ -653,9 +699,14 @@ impl App {
         let io = self.io.clone();
         let weak = self.ui.clone();
         let fut = self.spawn_io(async move {
-            let path = io.paths.previews.join(format!("{}.{}", item.id, url_ext(&item.full_url)));
+            // Videos and GIFs can't be drawn here; show their still picture instead.
+            let (url, name) = if item.is_animated() {
+                (item.peek_url().to_string(), format!("{}-peek.{}", item.id, url_ext(item.peek_url())))
+            } else {
+                (item.full_url.clone(), format!("{}.{}", item.id, url_ext(&item.full_url)))
+            };
             let mut last_pct = -1;
-            net::download(&io.http, &item.full_url, &path, move |p| {
+            let path = fetch(&io.http, &url, io.paths.previews.join(name), move |p| {
                 let pct = (p * 100.0) as i32;
                 if pct != last_pct {
                     last_pct = pct;
@@ -717,12 +768,11 @@ impl App {
         let fut = self.spawn_io(async move {
             // Reuse the full image if the preview already fetched it.
             let full = io.paths.previews.join(format!("{}.{}", item.id, url_ext(&item.full_url)));
-            let path = if tokio::fs::try_exists(&full).await.unwrap_or(false) {
+            let path = if !item.is_animated() && tokio::fs::try_exists(&full).await.unwrap_or(false) {
                 full
             } else {
-                let path = io.paths.previews.join(format!("{}-peek.{}", item.id, url_ext(item.peek_url())));
-                net::download(&io.http, item.peek_url(), &path, |_| {}).await?;
-                path
+                let cache = io.paths.previews.join(format!("{}-peek.{}", item.id, url_ext(item.peek_url())));
+                fetch(&io.http, item.peek_url(), cache, |_| {}).await?
             };
             tokio::task::spawn_blocking(move || imaging::load_scaled(&path, 1600)).await?
         });
@@ -802,7 +852,9 @@ impl App {
             }
             match result {
                 Ok(path) => {
-                    app.mark_downloaded(&item, &path);
+                    if item.local_path().is_none() {
+                        app.mark_downloaded(&item, &path);
+                    }
                     app.set_status(format!("Downloaded ✓  {}", path.display()));
                 }
                 Err(e) => app.set_status(format!("Download failed: {e:#}")),
@@ -842,8 +894,11 @@ impl App {
                     if let Err(e) = app.store.add_history(&item) {
                         eprintln!("saving history: {e:#}");
                     }
-                    app.mark_downloaded(&item, &dest);
-                    app.set_status(format!("Wallpaper set ✓  (saved to {})", dest.display()));
+                    if item.local_path().is_none() {
+                        app.mark_downloaded(&item, &dest);
+                    }
+                    app.set_status(format!("Wallpaper set ✓  ({})", dest.display()));
+                    app.applied_by_hand(&item);
                 }
                 Err(e) => app.set_status(format!("Couldn't set wallpaper: {e:#}")),
             }
@@ -910,13 +965,12 @@ impl App {
             let cfg = &st.config;
             ui.set_reddit_client_id(cfg.reddit.client_id.as_str().into());
             ui.set_reddit_subreddits(cfg.reddit.subreddits.as_str().into());
-            ui.set_auto_enabled(cfg.auto.enabled);
             ui.set_show_nsfw(cfg.show_nsfw);
-            ui.set_auto_interval_index(
-                INTERVALS_MIN.iter().position(|&m| m == cfg.auto.interval_minutes).unwrap_or(2) as i32,
-            );
-            ui.set_auto_pool_index(Pool::ALL.iter().position(|&p| p == cfg.auto.pool).unwrap_or(0) as i32);
+            ui.set_start_in_tray(cfg.start_in_tray);
+            ui.set_tray_available(st.tray_available);
         }
+        ui.set_video_plugin_ok(plasma::video_plugin_installed());
+        ui.set_settings_advanced(false);
         self.sync_reddit_ui();
         ui.set_settings_open(true);
     }
@@ -1051,107 +1105,30 @@ impl App {
         self.sync_reddit_ui();
     }
 
-    fn read_auto_settings(&self, enabled: Option<bool>) {
-        let Some(ui) = self.ui.upgrade() else { return };
-        let mut st = self.state.borrow_mut();
-        if let Some(on) = enabled {
-            st.config.auto.enabled = on;
-        }
-        st.config.auto.interval_minutes =
-            INTERVALS_MIN.get(ui.get_auto_interval_index() as usize).copied().unwrap_or(60);
-        st.config.auto.pool = Pool::ALL.get(ui.get_auto_pool_index() as usize).copied().unwrap_or_default();
-    }
-
     fn close_settings(self: &Rc<Self>) {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_settings_open(false);
         }
-        let (changed, sources_changed, auto_changed, config) = {
+        let (changed, sources_changed) = {
             let mut st = self.state.borrow_mut();
             let (before, now) = (&st.config_before, &st.config);
             let sources_changed = before.enabled != now.enabled
                 || before.keys != now.keys
                 || before.reddit != now.reddit
                 || before.show_nsfw != now.show_nsfw;
-            let auto_changed = before.auto != now.auto;
             let changed = before != now;
             st.reddit = st.config.reddit_session();
             st.config_before = st.config.clone();
-            (changed, sources_changed, auto_changed, st.config.clone())
+            (changed, sources_changed)
         };
         if !changed {
             return;
         }
         self.save_config();
         self.refresh_source_choices();
-        if auto_changed {
-            let fut = self.spawn_io(async move {
-                tokio::task::spawn_blocking(move || autochange::sync_timer(&config)).await??;
-                Ok(())
-            });
-            let app = self.clone();
-            spawn_local(async move {
-                if let Err(e) = fut.await {
-                    app.set_status(format!("Couldn't set up auto-change: {e:#}"));
-                }
-            });
-        }
         if sources_changed {
             self.search();
         }
-    }
-
-    /// "Change now": same picking logic as the background timer.
-    fn change_now(self: &Rc<Self>) {
-        self.read_auto_settings(None);
-        let set_auto_status = |app: &App, s: String| {
-            if let Some(ui) = app.ui.upgrade() {
-                ui.set_auto_status(s.into());
-            }
-        };
-        set_auto_status(self, "Changing…".into());
-        let (config, reddit) = {
-            let st = self.state.borrow();
-            (st.config.clone(), st.reddit.clone())
-        };
-        let local = match config.auto.pool {
-            Pool::Sources => None,
-            pool => match autochange::pick_local(&self.store, pool) {
-                Ok(Some(item)) => Some(item),
-                Ok(None) => {
-                    set_auto_status(self, format!("No {} yet.", if pool == Pool::Favorites { "favorites" } else { "downloads" }));
-                    return;
-                }
-                Err(e) => {
-                    set_auto_status(self, format!("Failed: {e:#}"));
-                    return;
-                }
-            },
-        };
-        let recent: HashSet<String> =
-            self.store.history().unwrap_or_default().into_iter().take(200).map(|i| i.id).collect();
-        let io = self.io.clone();
-        let fut = self.spawn_io(async move {
-            let item = match local {
-                Some(item) => item,
-                None => autochange::pick_remote(&io.http, &config, reddit.as_ref(), &recent).await?,
-            };
-            let dest =
-                autochange::download_and_apply(&io.http, &io.paths, &item, config.key(SourceKind::Unsplash)).await?;
-            Ok((item, dest))
-        });
-        let app = self.clone();
-        spawn_local(async move {
-            match fut.await {
-                Ok((item, dest)) => {
-                    let _ = app.store.add_history(&item);
-                    app.mark_downloaded(&item, &dest);
-                    let what = if item.credit.is_empty() { item.id.clone() } else { item.credit.clone() };
-                    set_auto_status(&app, format!("Set ✓ {what}"));
-                }
-                Err(e) => set_auto_status(&app, format!("Failed: {e:#}")),
-            }
-        });
     }
 }
 
@@ -1170,10 +1147,49 @@ fn run_headless_next() -> Result<()> {
     }
 }
 
+/// One window per person: a second launch asks the running one to show itself.
+/// Returns false if another instance took the request.
+fn claim_single_instance(show: impl Fn() + Send + 'static) -> bool {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    // dev aid: FREEPAPER_SECOND_INSTANCE=1 runs alongside an open window
+    if std::env::var_os("FREEPAPER_SECOND_INSTANCE").is_some() {
+        return true;
+    }
+    let Some(dir) = dirs::runtime_dir() else { return true };
+    let path = dir.join("FreePaper.sock");
+    if let Ok(mut running) = UnixStream::connect(&path) {
+        let _ = running.write_all(b"show");
+        return false;
+    }
+    let _ = std::fs::remove_file(&path); // stale socket from a crash
+    if let Ok(listener) = UnixListener::bind(&path) {
+        std::thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let mut buf = [0u8; 4];
+                let mut conn = conn;
+                if conn.read(&mut buf).is_ok() {
+                    show();
+                }
+            }
+        });
+    }
+    true
+}
+
+/// Is there a system tray to sit in? (KDE and most desktops run this watcher.)
+async fn tray_exists() -> bool {
+    let Ok(conn) = zbus::Connection::session().await else { return false };
+    let Ok(dbus) = zbus::fdo::DBusProxy::new(&conn).await else { return false };
+    let Ok(name) = zbus::names::BusName::try_from("org.kde.StatusNotifierWatcher") else { return false };
+    dbus.name_has_owner(name).await.unwrap_or(false)
+}
+
 fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--next") {
         return run_headless_next();
     }
+    let start_hidden = std::env::args().any(|a| a == "--tray");
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -1190,8 +1206,21 @@ fn main() -> Result<()> {
     let favorites = store.favorite_ids()?;
     let downloaded: HashSet<String> = store.downloads()?.into_iter().map(|i| i.id).collect();
     let config = Config::load(&io.paths.config);
+    let tray_available = rt.block_on(tray_exists());
 
     let ui = AppWindow::new()?;
+    {
+        let weak = ui.as_weak();
+        let claimed = claim_single_instance(move || {
+            let _ = weak.upgrade_in_event_loop(|ui| {
+                let _ = ui.show();
+            });
+        });
+        if !claimed {
+            println!("FreePaper is already running — showing its window.");
+            return Ok(());
+        }
+    }
     // Wayland app id = name of the .desktop file, so KDE shows the right icon/name.
     if let Err(e) = slint::set_xdg_app_id("FreePaper") {
         eprintln!("couldn't set app id: {e}");
@@ -1206,18 +1235,33 @@ fn main() -> Result<()> {
     ui.set_theme_names(ModelRc::new(VecModel::from(
         theme::THEMES.iter().map(|t| SharedString::from(t.name)).collect::<Vec<_>>(),
     )));
-    apply_theme(&ui, &config.theme);
+    // nothing chosen yet (first launch): Simple, matching the system, until they pick
+    let first_launch = config.theme.is_empty();
+    apply_theme(&ui, if first_launch { theme::simple_for(ui.get_system_dark()) } else { &config.theme });
+    let collections_model = Rc::new(VecModel::<CollectionRow>::default());
     ui.set_columns_index(match config.columns {
         0 => 0,
         n => n.clamp(2, 6) as i32 - 1,
     });
 
-    // Keep the timer pointing at this binary if auto-change is on.
-    if config.auto.enabled {
+    // The taskbar and launcher take the icon and name from an installed app entry.
+    rt.spawn_blocking(|| {
+        if let Err(e) = autochange::install_desktop_entry() {
+            eprintln!("app entry: {e:#}");
+        }
+    });
+
+    // Keep the timer and login entry pointing at this binary (or gone, if switched off).
+    {
         let cfg = config.clone();
         rt.spawn_blocking(move || {
             if let Err(e) = autochange::sync_timer(&cfg) {
-                eprintln!("auto-change timer: {e:#}");
+                eprintln!("rotation timer: {e:#}");
+            }
+            if cfg.start_in_tray
+                && let Err(e) = autochange::sync_autostart(true)
+            {
+                eprintln!("login entry: {e:#}");
             }
         });
     }
@@ -1228,6 +1272,8 @@ fn main() -> Result<()> {
         ui: ui.as_weak(),
         io,
         store,
+        collections_model,
+        tray: RefCell::new(None),
         settings_model,
         state: RefCell::new(State {
             view: 0,
@@ -1241,6 +1287,10 @@ fn main() -> Result<()> {
             preview: None,
             preview_generation: 0,
             peek_generation: 0,
+            collection: None,
+            pending_keep: None,
+            rotation_choices: Vec::new(),
+            tray_available,
             applying: false,
             downloading: false,
             reddit: config.reddit_session(),
@@ -1285,7 +1335,9 @@ fn main() -> Result<()> {
     });
     on!(on_toggle_dark, |a| {
         let pair = theme::get(&a.state.borrow().config.theme).pair;
-        a.set_theme(pair);
+        if let Some(pair) = pair {
+            a.set_theme(pair);
+        }
     });
     on!(on_nsfw_toggled, |a, on| {
         a.state.borrow_mut().config.show_nsfw = on;
@@ -1333,17 +1385,50 @@ fn main() -> Result<()> {
     });
     on!(on_reddit_login, |a| a.reddit_login());
     on!(on_reddit_logout, |a| a.reddit_logout());
-    on!(on_auto_toggled, |a, on| {
-        a.read_auto_settings(Some(on));
-        if let Some(ui) = a.ui.upgrade() {
-            ui.set_auto_enabled(on);
-        }
-    });
-    on!(on_auto_changed, |a| a.read_auto_settings(None));
-    on!(on_change_now, |a| a.change_now());
+    library::wire(&ui, &app);
 
     app.refresh_source_choices();
+    app.refresh_library();
     app.search();
+    if first_launch {
+        app.offer_theme_choice();
+    }
+
+    // The tray is a remote control; without one, closing the window quits.
+    if tray_available {
+        match Tray::new() {
+            Ok(tray) => {
+                let weak = ui.as_weak();
+                tray.on_open(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        let _ = ui.show();
+                    }
+                });
+                let a = app.clone();
+                tray.on_next(move || a.rotation_next());
+                let a = app.clone();
+                tray.on_toggle_pause(move || a.rotation_toggle_pause());
+                tray.on_quit(|| {
+                    let _ = slint::quit_event_loop();
+                });
+                *app.tray.borrow_mut() = Some(tray);
+                app.refresh_library();
+            }
+            Err(e) => {
+                eprintln!("no tray icon: {e}");
+                app.state.borrow_mut().tray_available = false;
+            }
+        }
+    }
+    {
+        let a = app.clone();
+        ui.window().on_close_requested(move || {
+            if !a.state.borrow().tray_available {
+                let _ = slint::quit_event_loop();
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
 
 
 
@@ -1360,7 +1445,10 @@ fn main() -> Result<()> {
         timer
     });
 
-    ui.run()?;
+    if !(start_hidden && app.state.borrow().tray_available) {
+        ui.show()?;
+    }
+    slint::run_event_loop_until_quit()?;
     rt.shutdown_background();
     Ok(())
 }

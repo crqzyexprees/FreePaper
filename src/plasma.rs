@@ -2,9 +2,9 @@
 //! (the same call `qdbus-qt6 org.kde.plasmashell /PlasmaShell evaluateScript` makes).
 //! Works on Wayland because plasmashell does the actual work.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 async fn evaluate(script: String) -> Result<String> {
     let conn = zbus::Connection::session().await.context("connecting to session D-Bus")?;
@@ -36,14 +36,82 @@ for (const d of desktops()) {{
     )
 }
 
-/// Set a static image as the wallpaper on all screens.
-pub async fn apply_image(path: &Path) -> Result<()> {
-    evaluate(image_script(path)).await.map(|_| ())
+/// The video wallpaper plugin FreePaper knows how to drive (Plasma has none built in).
+pub const VIDEO_PLUGIN: &str = "luisbocanegra.smart.video.wallpaper.reborn";
+pub const VIDEO_PLUGIN_NAME: &str = "Smart Video Wallpaper Reborn";
+pub const VIDEO_PLUGIN_URL: &str = "https://github.com/luisbocanegra/plasma-smart-video-wallpaper-reborn#installing";
+
+/// Is the video wallpaper plugin installed (for this user or system-wide)?
+pub fn video_plugin_installed() -> bool {
+    let mut roots = vec![PathBuf::from("/usr/share"), PathBuf::from("/usr/local/share")];
+    roots.extend(dirs::data_dir());
+    roots.iter().any(|r| r.join("plasma/wallpapers").join(VIDEO_PLUGIN).is_dir())
+}
+
+/// The Plasma script that plays `path` as a looping video wallpaper on every desktop.
+pub fn video_script(path: &Path) -> String {
+    let uri = format!("file://{}", path.display());
+    // The plugin stores its playlist as a JSON string.
+    let list = serde_json::json!([{ "filename": uri, "enabled": true }]).to_string();
+    let list = serde_json::to_string(&list).expect("string serialises");
+    format!(
+        r#"const videos = {list};
+for (const d of desktops()) {{
+    d.wallpaperPlugin = "{VIDEO_PLUGIN}";
+    d.currentConfigGroup = ["Wallpaper", "{VIDEO_PLUGIN}", "General"];
+    d.writeConfig("VideoUrls", videos);
+}}"#
+    )
+}
+
+/// Plasma's video plugin can't play GIFs, so turn one into an mp4 next to it (once).
+async fn gif_to_mp4(gif: &Path) -> Result<PathBuf> {
+    let mp4 = gif.with_extension("gif.mp4");
+    if tokio::fs::try_exists(&mp4).await.unwrap_or(false) {
+        return Ok(mp4);
+    }
+    let tmp = gif.with_extension("gif.tmp.mp4");
+    let out = tokio::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(gif)
+        // even dimensions + yuv420p so every player accepts it
+        .args(["-movflags", "+faststart", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"])
+        .arg(&tmp)
+        .output()
+        .await
+        .context("running ffmpeg (needed to use a GIF as a wallpaper)")?;
+    if !out.status.success() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        bail!("ffmpeg couldn't convert the GIF: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    tokio::fs::rename(&tmp, &mp4).await?;
+    Ok(mp4)
+}
+
+/// Set a picture, GIF or video file as the wallpaper on all screens.
+pub async fn apply(path: &Path) -> Result<()> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    if !crate::model::is_animated_ext(ext) {
+        return evaluate(image_script(path)).await.map(|_| ());
+    }
+    if !video_plugin_installed() {
+        bail!("animated wallpapers need the “{VIDEO_PLUGIN_NAME}” Plasma plugin — see Settings");
+    }
+    let video = if ext.eq_ignore_ascii_case("gif") { gif_to_mp4(path).await? } else { path.to_path_buf() };
+    evaluate(video_script(&video)).await.map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_script_embeds_playlist_json() {
+        let s = video_script(Path::new("/home/u/a \"b\".mp4"));
+        assert!(s.contains(VIDEO_PLUGIN));
+        // a JSON list, encoded once more as a JS string literal
+        assert!(s.contains(r#"[{\"enabled\":true,\"filename\":\"file:///home/u/a \\\"b\\\".mp4\"}]"#), "{s}");
+    }
 
     #[test]
     fn script_escapes_path() {

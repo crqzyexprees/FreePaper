@@ -20,9 +20,14 @@ Rust + Slint (chosen over Python for responsiveness).
   - API key: `unsplash` (must ping `download_location` on download), `pexels`, `pixabay` (free API max 1280px)
   - `reddit` — per-user OAuth "installed app" flow, redirect `http://127.0.0.1:65010/callback`, refresh token in config
 - UI themes: `src/theme.rs` table of `Look` structs pushed into the Slint `Theme` global (colors, fonts, radius, texture index 0–4 → `ui/{paper,metal,stars,grunge,grid}`); Fluent `Palette.color-scheme` follows `Theme.dark`. Generic art-style names only — no franchise names/assets. Custom `PaperButton`/`PaperSwitch`/`PaperCheck`. Hover peek = medium image (`Item::preview_url`) revealed with a circular "water drop" clip
-- NSFW: opt-in `show_nsfw` in config → `Query::nsfw`; Wallhaven purity 110 without key / 111 with key, Reddit `over_18` posts; auto-change always SFW
-- `src/config.rs` — `~/.config/FreePaper/config.json` (0600): enabled sites, API keys, Reddit login, auto-change
-- `src/autochange.rs` — pick + download + apply; installs/removes systemd user timer `FreePaper-autochange.timer` running `FreePaper --next`
+- NSFW: opt-in `show_nsfw` in config → `Query::nsfw`; Wallhaven purity 110 without key / 111 with key, Reddit `over_18` posts
+- `src/config.rs` — `~/.config/FreePaper/config.json` (0600): enabled sources, API keys, Reddit login, Rotation (key `auto`), theme, start-in-tray
+- `src/autochange.rs` — the Rotation (see `docs/adr/0001`): `pick_next` (Collections in order, Favorites/Downloads random without repeats, progress in the store's `state` table), download + apply; systemd user timer `FreePaper-autochange.timer` running `FreePaper --next` only while Rotation is on and not paused; self-installed `.desktop` entry + icon (taskbar logo) and the autostart entry
+- `src/library.rs` — Library panel logic: Collections (incl. files from disk via kdialog/zenity, ffmpeg stills), Rotation pop-ups and rules, tray actions, first-launch theme chooser
+- `src/sources/videos.rs` — Pexels/Pixabay video wallpapers (`Query::videos`); `src/plasma.rs` applies videos/GIFs through the Smart Video Wallpaper Reborn plugin (`VideoUrls` JSON), GIF → mp4 via ffmpeg
+- Tray: Slint `SystemTrayIcon` (`Tray` in `ui/app.slint`), only when `org.kde.StatusNotifierWatcher` exists; single instance via `$XDG_RUNTIME_DIR/FreePaper.sock` (`FREEPAPER_SECOND_INSTANCE=1` bypasses it for dev)
+- Vocabulary is in `GLOSSARY.md` (Source, Browse, Library, Collection, Rotation, Peek, Preview…) — use those words in UI text
+- **Testing caution:** sandboxing with `XDG_*_HOME` does NOT isolate Plasma — `--next` or Apply in a sandbox still changes the real desktop wallpaper
 - `src/plasma.rs` — apply wallpaper via D-Bus; `src/store.rs` — SQLite favorites/history/downloads (`~/.local/share/FreePaper/FreePaper.db`)
 - Disk: thumbs/previews cache in `~/.cache/FreePaper/`, downloaded/applied wallpapers in `~/Pictures/FreePaper/`
 
@@ -35,10 +40,11 @@ Rust + Slint (chosen over Python for responsiveness).
 - `cargo run --release` (use release to judge smoothness)
 - `cargo test` — unit tests; `cargo test -- --ignored --nocapture` also hits live sites + a read-only plasmashell D-Bus call
 - Scroll benchmark: `FREEPAPER_BENCH=1 SLINT_DEBUG_PERFORMANCE=refresh_full_speed,console ./target/release/FreePaper` (auto-scrolls; prints FPS)
-- `FreePaper --next` — apply the next auto-change wallpaper headless
+- `FreePaper --next` — apply the next Rotation wallpaper headless; `FreePaper --tray` — start hidden in the tray
 
 ## Next
-- Animated wallpapers: needs a video wallpaper plugin (none installed yet — e.g. Smart Video Wallpaper Reborn); GIF → mp4/webm via ffmpeg (system ffmpeg has libx264/libvpx-vp9/libsvtav1/VAAPI); Pexels/Pixabay have video APIs
-- Battery-aware pause (UPower; battery is `BAT1`), fullscreen detection (KWin script on Wayland)
-- System tray (Slint `system-tray` feature), `.desktop` file for a proper app icon/id
+- Animated: applying a video/GIF is untested end to end (plugin not installed on the dev machine); battery-aware pause is left to the plugin's own setting
+- Wallpaper Engine files: import from a folder the person chooses (never Steam lookups); parked until such files exist
+- Sync between devices (parked)
+- Fullscreen detection (KWin script on Wayland)
 - Store secrets in KWallet/Secret Service instead of the config file

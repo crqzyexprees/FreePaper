@@ -32,13 +32,12 @@ pub struct Config {
     /// Grid columns; 0 = fit to window width.
     #[serde(default)]
     pub columns: u32,
-    /// Theme id from `theme::THEMES`.
-    #[serde(default = "default_theme")]
+    /// Theme id from `theme::THEMES`; empty until the person picks one on first launch.
+    #[serde(default)]
     pub theme: String,
-}
-
-fn default_theme() -> String {
-    crate::theme::DEFAULT.to_string()
+    /// Offer "start hidden in the tray" at login.
+    #[serde(default)]
+    pub start_in_tray: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,18 +68,18 @@ pub enum Pool {
     #[default]
     Favorites,
     Downloads,
-    /// Fresh wallpapers from the selected sites.
-    Sources,
+    /// One hand-picked Collection (`AutoConfig::collection_id`).
+    Collection,
+    /// Anything an older version wrote (e.g. "sources"); switches the Rotation off.
+    #[serde(other)]
+    Unknown,
 }
 
-impl Pool {
-    /// Must match the pool ComboBox in `ui/app.slint`.
-    pub const ALL: [Pool; 3] = [Pool::Favorites, Pool::Downloads, Pool::Sources];
-}
+/// The Rotation interval is free-form within these bounds.
+pub const MIN_INTERVAL_MIN: u32 = 15;
+pub const MAX_INTERVAL_MIN: u32 = 24 * 60;
 
-/// Must match the interval ComboBox in `ui/app.slint`.
-pub const INTERVALS_MIN: [u32; 6] = [15, 30, 60, 180, 720, 1440];
-
+/// The Rotation (config key stays `auto` so older configs keep loading).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoConfig {
     #[serde(default)]
@@ -89,6 +88,18 @@ pub struct AutoConfig {
     pub interval_minutes: u32,
     #[serde(default)]
     pub pool: Pool,
+    #[serde(default)]
+    pub collection_id: Option<i64>,
+    /// Paused from the tray; survives restarts.
+    #[serde(default)]
+    pub paused: bool,
+}
+
+impl AutoConfig {
+    /// The background timer should exist.
+    pub fn running(&self) -> bool {
+        self.enabled && !self.paused
+    }
 }
 
 fn default_interval() -> u32 {
@@ -97,7 +108,7 @@ fn default_interval() -> u32 {
 
 impl Default for AutoConfig {
     fn default() -> Self {
-        AutoConfig { enabled: false, interval_minutes: default_interval(), pool: Pool::default() }
+        AutoConfig { enabled: false, interval_minutes: default_interval(), pool: Pool::default(), collection_id: None, paused: false }
     }
 }
 
@@ -105,12 +116,27 @@ impl Config {
     /// Missing or unreadable config falls back to defaults (and says why).
     pub fn load(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+            Ok(s) => Self::parse(&s).unwrap_or_else(|e| {
                 eprintln!("ignoring malformed {}: {e}", path.display());
                 Config::default()
             }),
             Err(_) => Config::default(),
         }
+    }
+
+    /// Parse a saved config, bringing older ones up to date.
+    pub fn parse(json: &str) -> Result<Self> {
+        let mut cfg: Config = serde_json::from_str(json)?;
+        // Saved before themes could be chosen: that person was using Rustic.
+        if cfg.theme.is_empty() {
+            cfg.theme = crate::theme::LEGACY_DEFAULT.to_string();
+        }
+        if cfg.auto.pool == Pool::Unknown || (cfg.auto.pool == Pool::Collection && cfg.auto.collection_id.is_none()) {
+            cfg.auto.pool = Pool::Favorites;
+            cfg.auto.enabled = false;
+        }
+        cfg.auto.interval_minutes = cfg.auto.interval_minutes.clamp(MIN_INTERVAL_MIN, MAX_INTERVAL_MIN);
+        Ok(cfg)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -193,7 +219,9 @@ mod tests {
         let path = dir.join("config.json");
         let mut c = Config::default();
         c.keys.insert("unsplash".into(), "secret".into());
-        c.auto.pool = Pool::Sources;
+        c.auto.pool = Pool::Collection;
+        c.auto.collection_id = Some(3);
+        c.theme = "neon".into();
         c.save(&path).unwrap();
         assert_eq!(Config::load(&path), c);
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -203,8 +231,22 @@ mod tests {
 
     #[test]
     fn old_config_without_new_fields_loads() {
-        let c: Config = serde_json::from_str(r#"{"keys":{"pexels":"x"}}"#).unwrap();
+        let c = Config::parse(r#"{"keys":{"pexels":"x"}}"#).unwrap();
         assert_eq!(c.reddit.subreddits, DEFAULT_SUBREDDITS);
         assert_eq!(c.auto.interval_minutes, 60);
+        assert_eq!(c.theme, "rustic"); // existing installs keep the look they had
+        assert_eq!(Config::default().theme, ""); // new installs get to choose
+    }
+
+    #[test]
+    fn removed_pool_switches_rotation_off() {
+        let c = Config::parse(r#"{"auto":{"enabled":true,"interval_minutes":5,"pool":"sources"}}"#).unwrap();
+        assert!(!c.auto.enabled);
+        assert_eq!(c.auto.pool, Pool::Favorites);
+        assert_eq!(c.auto.interval_minutes, MIN_INTERVAL_MIN);
+        let c = Config::parse(r#"{"auto":{"enabled":true,"pool":"collection"}}"#).unwrap();
+        assert!(!c.auto.enabled);
+        let c = Config::parse(r#"{"auto":{"enabled":true,"pool":"downloads","paused":true}}"#).unwrap();
+        assert!(c.auto.enabled && !c.auto.running());
     }
 }

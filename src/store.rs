@@ -14,6 +14,14 @@ pub struct Store {
     conn: Connection,
 }
 
+/// A named, hand-picked group of wallpapers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collection {
+    pub id: i64,
+    pub name: String,
+    pub count: u32,
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -50,6 +58,22 @@ impl Store {
                  item TEXT NOT NULL,
                  path TEXT NOT NULL,
                  downloaded_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS collections (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL UNIQUE,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS collection_items (
+                 collection_id INTEGER NOT NULL,
+                 id TEXT NOT NULL,
+                 item TEXT NOT NULL,
+                 position INTEGER NOT NULL,
+                 PRIMARY KEY (collection_id, id)
+             );
+             CREATE TABLE IF NOT EXISTS state (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
              );",
         )?;
         // The GUI and the auto-change timer (`--next`) may write at the same time.
@@ -126,6 +150,95 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    // ---- collections ----
+
+    pub fn collections(&self) -> Result<Vec<Collection>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.name, (SELECT COUNT(*) FROM collection_items i WHERE i.collection_id = c.id)
+             FROM collections c ORDER BY c.name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |r| Ok(Collection { id: r.get(0)?, name: r.get(1)?, count: r.get(2)? }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Creates the collection, or returns the existing one with that name.
+    pub fn create_collection(&self, name: &str) -> Result<i64> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), "a collection needs a name");
+        self.conn.execute("INSERT OR IGNORE INTO collections (name, created_at) VALUES (?1, ?2)", params![name, now()])?;
+        Ok(self.conn.query_row("SELECT id FROM collections WHERE name = ?1", params![name], |r| r.get(0))?)
+    }
+
+    pub fn rename_collection(&self, id: i64, name: &str) -> Result<()> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), "a collection needs a name");
+        self.conn.execute("UPDATE collections SET name = ?2 WHERE id = ?1", params![id, name])?;
+        Ok(())
+    }
+
+    pub fn delete_collection(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM collection_items WHERE collection_id = ?1", params![id])?;
+        self.conn.execute("DELETE FROM collections WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Appends at the end; adding a wallpaper twice keeps its place.
+    pub fn add_to_collection(&self, id: i64, item: &Item) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO collection_items (collection_id, id, item, position)
+             VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(position), 0) + 1 FROM collection_items WHERE collection_id = ?1))",
+            params![id, item.id, serde_json::to_string(item)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_from_collection(&self, id: i64, item_id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM collection_items WHERE collection_id = ?1 AND id = ?2", params![id, item_id])?;
+        Ok(())
+    }
+
+    /// In the order the person arranged.
+    pub fn collection_items(&self, id: i64) -> Result<Vec<Item>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT item FROM collection_items WHERE collection_id = ?1 ORDER BY position, rowid")?;
+        let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for json in rows {
+            if let Ok(item) = serde_json::from_str(&json?) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Move one wallpaper earlier (`-1`) or later (`+1`) in its collection.
+    pub fn move_in_collection(&self, id: i64, item_id: &str, delta: i32) -> Result<()> {
+        let mut ids: Vec<String> = self.collection_items(id)?.into_iter().map(|i| i.id).collect();
+        let Some(from) = ids.iter().position(|i| i == item_id) else { return Ok(()) };
+        let to = (from as i64 + delta as i64).clamp(0, ids.len() as i64 - 1) as usize;
+        let moved = ids.remove(from);
+        ids.insert(to, moved);
+        for (pos, item_id) in ids.iter().enumerate() {
+            self.conn.execute(
+                "UPDATE collection_items SET position = ?3 WHERE collection_id = ?1 AND id = ?2",
+                params![id, item_id, pos as i64 + 1],
+            )?;
+        }
+        Ok(())
+    }
+
+    // ---- small persistent state (where the Rotation is up to) ----
+
+    pub fn state(&self, key: &str) -> Option<String> {
+        self.conn.query_row("SELECT value FROM state WHERE key = ?1", params![key], |r| r.get(0)).ok()
+    }
+
+    pub fn set_state(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO state (key, value) VALUES (?1, ?2)", params![key, value])?;
+        Ok(())
+    }
+
     fn items(&self, sql: &str) -> Result<Vec<Item>> {
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -177,6 +290,40 @@ mod tests {
         s.add_download(&item("a"), &exists).unwrap(); // re-download doesn't duplicate
         let ids: Vec<_> = s.downloads().unwrap().into_iter().map(|i| i.id).collect();
         assert_eq!(ids, ["a"]);
+    }
+
+    #[test]
+    fn collections_keep_order_and_move() {
+        let s = Store::in_memory().unwrap();
+        let work = s.create_collection(" Work ").unwrap();
+        assert_eq!(s.create_collection("Work").unwrap(), work); // same name → same collection
+        let weekend = s.create_collection("Weekend").unwrap();
+        for id in ["a", "b", "c", "a"] {
+            s.add_to_collection(work, &item(id)).unwrap();
+        }
+        s.add_to_collection(weekend, &item("a")).unwrap(); // one wallpaper, two collections
+        let ids = |c| s.collection_items(c).unwrap().into_iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(ids(work), ["a", "b", "c"]);
+        s.move_in_collection(work, "c", -1).unwrap();
+        s.move_in_collection(work, "a", -1).unwrap(); // already first
+        assert_eq!(ids(work), ["a", "c", "b"]);
+        s.remove_from_collection(work, "c").unwrap();
+        assert_eq!(ids(work), ["a", "b"]);
+        let all = s.collections().unwrap();
+        assert_eq!(all.iter().map(|c| (c.name.as_str(), c.count)).collect::<Vec<_>>(), [("Weekend", 1), ("Work", 2)]);
+        s.rename_collection(work, "Office").unwrap();
+        s.delete_collection(weekend).unwrap();
+        assert_eq!(s.collections().unwrap().len(), 1);
+        assert!(s.create_collection("  ").is_err());
+    }
+
+    #[test]
+    fn state_roundtrip() {
+        let s = Store::in_memory().unwrap();
+        assert_eq!(s.state("k"), None);
+        s.set_state("k", "1").unwrap();
+        s.set_state("k", "2").unwrap();
+        assert_eq!(s.state("k").as_deref(), Some("2"));
     }
 
     #[test]

@@ -28,6 +28,12 @@ pub async fn download(
         progress(1.0);
         return Ok(());
     }
+    // Files the person added from disk: just copy into the cache.
+    if let Some(local) = url.strip_prefix("file://") {
+        tokio::fs::copy(local, dest).await.with_context(|| format!("reading {local}"))?;
+        progress(1.0);
+        return Ok(());
+    }
     let mut resp = http
         .get(url)
         .send()

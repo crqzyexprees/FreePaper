@@ -1,24 +1,26 @@
-//! Automatic wallpaper changes.
+//! The Rotation: cycling the desktop through a chosen set of wallpapers.
 //!
 //! The schedule lives in a systemd *user* timer that runs `FreePaper --next`,
 //! so it keeps working when the window is closed and survives reboots. The
-//! timer exists only while auto-change is switched on in Settings.
+//! timer exists only while the Rotation is switched on (and not paused).
 
-use std::collections::HashSet;
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{Config, Pool};
+use crate::config::{AutoConfig, Config, Pool};
 use crate::model::{Item, url_ext};
 use crate::paths::Paths;
-use crate::sources::{self, Query, Sorting, SourceKind};
+use crate::sources::{self, SourceKind};
 use crate::store::Store;
 use crate::{net, plasma};
 
 const UNIT: &str = "FreePaper-autochange";
+/// Store keys remembering where the Rotation is up to.
+const LAST: &str = "rotation.last";
+const SHOWN: &str = "rotation.shown";
 
 /// Pseudo-random index in `0..n` (no need for a crypto RNG to pick a wallpaper).
 pub fn random_index(n: usize) -> usize {
@@ -26,8 +28,15 @@ pub fn random_index(n: usize) -> usize {
     (r % n.max(1) as u64) as usize
 }
 
-/// Make sure the full-res file is in the wallpapers folder; returns its path.
+/// Make sure the full-res file is on disk; returns its path.
 pub async fn download_full(http: &reqwest::Client, paths: &Paths, item: &Item) -> Result<PathBuf> {
+    // Files added from the person's own disk are used where they are.
+    if let Some(local) = item.local_path() {
+        if !tokio::fs::try_exists(local).await.unwrap_or(false) {
+            bail!("{} is no longer there", local.display());
+        }
+        return Ok(local.to_path_buf());
+    }
     let ext = url_ext(&item.full_url);
     let dest = paths.wallpapers.join(format!("{}.{ext}", item.id));
     if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
@@ -47,7 +56,7 @@ pub async fn download_and_apply(
     unsplash_key: Option<String>,
 ) -> Result<PathBuf> {
     let dest = download_full(http, paths, item).await?;
-    plasma::apply_image(&dest).await?;
+    plasma::apply(&dest).await?;
     if let (Some(url), Some(key)) = (&item.download_ping, unsplash_key)
         && item.source == "unsplash"
     {
@@ -56,76 +65,92 @@ pub async fn download_and_apply(
     Ok(dest)
 }
 
-/// Pick from favorites/downloads, avoiding recently applied ones when possible.
-pub fn pick_local(store: &Store, pool: Pool) -> Result<Option<Item>> {
-    let items = match pool {
-        Pool::Favorites => store.favorites()?,
-        Pool::Downloads => store.downloads()?,
-        Pool::Sources => return Ok(None),
-    };
-    let recent: HashSet<String> = store.history()?.into_iter().take(items.len() / 2).map(|i| i.id).collect();
-    let fresh: Vec<&Item> = items.iter().filter(|i| !recent.contains(&i.id)).collect();
-    let choices = if fresh.is_empty() { items.iter().collect() } else { fresh };
-    Ok(if choices.is_empty() { None } else { Some(choices[random_index(choices.len())].clone()) })
+// ---- the Rotation set and what comes next ----
+
+/// The wallpapers the Rotation cycles through, in their natural order.
+pub fn rotation_set(store: &Store, auto: &AutoConfig) -> Result<Vec<Item>> {
+    match auto.pool {
+        Pool::Favorites => store.favorites(),
+        Pool::Downloads => store.downloads(),
+        Pool::Collection => store.collection_items(auto.collection_id.context("no collection chosen")?),
+        Pool::Unknown => Ok(Vec::new()),
+    }
 }
 
-/// Fetch something new from one of the active sources.
-pub async fn pick_remote(
-    http: &reqwest::Client,
-    config: &Config,
-    reddit: Option<&sources::reddit::Session>,
-    recent: &HashSet<String>,
-) -> Result<Item> {
-    let mut kinds: Vec<SourceKind> = config.active_sources().into_iter().filter(|k| k.uses_query()).collect();
-    if kinds.is_empty() {
-        bail!("no sites are switched on");
+/// Collections go in the arranged order, looping.
+fn next_in_order(ids: &[&str], last: Option<&str>) -> usize {
+    match last.and_then(|l| ids.iter().position(|i| *i == l)) {
+        Some(i) => (i + 1) % ids.len(),
+        None => 0,
     }
-    let mut errors = Vec::new();
-    // Try sources in random order until one gives a wallpaper we haven't used.
-    while !kinds.is_empty() {
-        let kind = kinds.remove(random_index(kinds.len()));
-        let q = Query {
-            sorting: if kind == SourceKind::Wallhaven { Sorting::Random } else { Sorting::Latest },
-            categories: [true, false, false],
-            min_resolution: Some("1920x1080".into()),
-            ..Query::default()
-        };
-        match sources::search(kind, http, &config.creds(kind, reddit), &q).await {
-            Ok(page) => {
-                let fresh: Vec<Item> = page
-                    .items
-                    .into_iter()
-                    .filter(|i| !recent.contains(&i.id) && (i.width == 0 || i.width >= 1920))
-                    .collect();
-                if !fresh.is_empty() {
-                    return Ok(fresh[random_index(fresh.len())].clone());
-                }
-            }
-            Err(e) => errors.push(format!("{}: {e:#}", kind.name())),
-        }
+}
+
+/// Favorites/Downloads go at random, showing every wallpaper once before any repeats.
+/// Returns the index and the updated "already shown" list.
+fn next_random(ids: &[&str], shown: &[String], last: Option<&str>, random: usize) -> (usize, Vec<String>) {
+    let mut shown: Vec<String> = shown.iter().filter(|s| ids.contains(&s.as_str())).cloned().collect();
+    let mut fresh: Vec<usize> = (0..ids.len()).filter(|&i| !shown.iter().any(|s| s == ids[i])).collect();
+    if fresh.is_empty() {
+        // Everything has had its turn: start a new round, but not with the one on screen.
+        shown.clear();
+        fresh = (0..ids.len()).filter(|&i| ids.len() == 1 || Some(ids[i]) != last).collect();
     }
-    bail!("couldn't find a new wallpaper ({})", errors.join("; "))
+    let pick = fresh[random % fresh.len()];
+    shown.push(ids[pick].to_string());
+    (pick, shown)
+}
+
+/// Choose the next wallpaper and remember it. Animated entries are skipped when
+/// the video wallpaper plugin is missing.
+pub fn pick_next(store: &Store, auto: &AutoConfig, video_ok: bool) -> Result<Item> {
+    let all = rotation_set(store, auto)?;
+    let items: Vec<&Item> = all.iter().filter(|i| video_ok || !i.is_animated()).collect();
+    if items.is_empty() {
+        bail!(if all.is_empty() {
+            "the Rotation set is empty"
+        } else {
+            "every wallpaper in the Rotation set is animated, and the video plugin is missing"
+        });
+    }
+    let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    let last = store.state(LAST);
+    let pick = if auto.pool == Pool::Collection {
+        next_in_order(&ids, last.as_deref())
+    } else {
+        let shown: Vec<String> = store.state(SHOWN).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let (pick, shown) = next_random(&ids, &shown, last.as_deref(), random_index(usize::MAX));
+        store.set_state(SHOWN, &serde_json::to_string(&shown)?)?;
+        pick
+    };
+    mark_shown(store, ids[pick])?;
+    Ok(items[pick].clone())
+}
+
+/// The person applied a member by hand and kept the Rotation on: carry on from it.
+pub fn mark_shown(store: &Store, id: &str) -> Result<()> {
+    store.set_state(LAST, id)
+}
+
+/// Start the next Rotation from the beginning (a new set was chosen).
+pub fn reset_progress(store: &Store) -> Result<()> {
+    store.set_state(LAST, "")?;
+    store.set_state(SHOWN, "[]")
 }
 
 /// `FreePaper --next`: headless, used by the systemd timer.
 pub async fn run_next(paths: &Paths) -> Result<Item> {
     let config = Config::load(&paths.config);
+    if !config.auto.running() {
+        bail!("the Rotation is switched off or paused");
+    }
     let store = Store::open(&paths.db)?;
     let http = net::client()?;
-    let item = match config.auto.pool {
-        Pool::Sources => {
-            let recent: HashSet<String> = store.history()?.into_iter().take(200).map(|i| i.id).collect();
-            let reddit = config.reddit_session();
-            pick_remote(&http, &config, reddit.as_ref(), &recent).await?
-        }
-        pool => pick_local(&store, pool)?.context(match pool {
-            Pool::Favorites => "no favorites yet — add some or pick another source for auto-change",
-            _ => "no downloads yet — download some or pick another source for auto-change",
-        })?,
-    };
+    let item = pick_next(&store, &config.auto, plasma::video_plugin_installed())?;
     let dest = download_and_apply(&http, paths, &item, config.key(SourceKind::Unsplash)).await?;
     store.add_history(&item)?;
-    store.add_download(&item, &dest)?;
+    if item.local_path().is_none() {
+        store.add_download(&item, &dest)?;
+    }
     Ok(item)
 }
 
@@ -166,12 +191,63 @@ fn systemctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+const ICON: &[u8] = include_bytes!("../packaging/FreePaper.png");
+
+/// Make sure the desktop knows FreePaper: an app-menu entry and its icon in the
+/// person's own data folder. The window's app id ("FreePaper") matches the entry,
+/// which is how the taskbar finds the logo. Rewritten only when something changed.
+pub fn install_desktop_entry() -> Result<()> {
+    let data = dirs::data_dir().context("no XDG data dir")?;
+    let icon = data.join("icons/hicolor/256x256/apps/FreePaper.png");
+    if std::fs::read(&icon).ok().as_deref() != Some(ICON) {
+        std::fs::create_dir_all(icon.parent().context("icon path")?)?;
+        std::fs::write(&icon, ICON)?;
+    }
+    let entry = desktop_entry(&executable()?);
+    let path = data.join("applications/FreePaper.desktop");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(entry.as_str()) {
+        std::fs::create_dir_all(path.parent().context("entry path")?)?;
+        std::fs::write(&path, entry)?;
+    }
+    Ok(())
+}
+
+pub fn desktop_entry(exe: &Path) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=FreePaper\n\
+         Comment=Browse, download and apply wallpapers\nExec=\"{}\"\nIcon=FreePaper\n\
+         Terminal=false\nCategories=Graphics;\nStartupWMClass=FreePaper\n",
+        exe.display()
+    )
+}
+
+/// Add or remove the login entry that starts FreePaper hidden in the tray.
+pub fn sync_autostart(on: bool) -> Result<()> {
+    let dir = dirs::config_dir().context("no XDG config dir")?.join("autostart");
+    let path = dir.join("FreePaper.desktop");
+    if on {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&path, autostart_entry(&executable()?))?;
+    } else if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
+pub fn autostart_entry(exe: &Path) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=FreePaper\nComment=Start FreePaper in the tray\n\
+         Exec=\"{}\" --tray\nIcon=FreePaper\nX-GNOME-Autostart-enabled=true\n",
+        exe.display()
+    )
+}
+
 /// Install/refresh or remove the timer to match the config.
 pub fn sync_timer(config: &Config) -> Result<()> {
     let dir = unit_dir()?;
     let service_path = dir.join(format!("{UNIT}.service"));
     let timer_path = dir.join(format!("{UNIT}.timer"));
-    if config.auto.enabled {
+    if config.auto.running() {
         std::fs::create_dir_all(&dir)?;
         let exe = executable()?;
         let (service, timer) = timer_units(&exe, config.auto.interval_minutes);
@@ -200,6 +276,70 @@ mod tests {
         assert!(service.contains("ExecStart=\"/opt/Free Paper/FreePaper\" --next"));
         assert!(timer.contains("OnUnitActiveSec=30min"));
         assert!(timer.contains("WantedBy=timers.target"));
+    }
+
+    #[test]
+    fn desktop_entry_matches_app_id() {
+        let e = desktop_entry(Path::new("/opt/FreePaper"));
+        assert!(e.contains("Exec=\"/opt/FreePaper\"\n") && e.contains("Icon=FreePaper\n"));
+        assert!(e.contains("StartupWMClass=FreePaper\n"));
+    }
+
+    #[test]
+    fn autostart_starts_in_tray() {
+        let e = autostart_entry(Path::new("/opt/Free Paper/FreePaper"));
+        assert!(e.contains("Exec=\"/opt/Free Paper/FreePaper\" --tray\n"), "{e}");
+    }
+
+    #[test]
+    fn collection_order_loops() {
+        let ids = ["a", "b", "c"];
+        assert_eq!(next_in_order(&ids, None), 0);
+        assert_eq!(next_in_order(&ids, Some("a")), 1);
+        assert_eq!(next_in_order(&ids, Some("c")), 0);
+        assert_eq!(next_in_order(&ids, Some("gone")), 0);
+    }
+
+    #[test]
+    fn random_shows_each_once_before_repeating() {
+        let ids = ["a", "b", "c"];
+        let (mut shown, mut last, mut seen) = (Vec::new(), None::<String>, Vec::new());
+        for r in [7usize, 7, 7] {
+            let (i, s) = next_random(&ids, &shown, last.as_deref(), r);
+            shown = s;
+            last = Some(ids[i].to_string());
+            seen.push(ids[i]);
+        }
+        seen.sort();
+        assert_eq!(seen, ids);
+        // new round: never starts with the one on screen, and forgets removed wallpapers
+        for r in 0..6 {
+            let (i, s) = next_random(&ids, &shown, last.as_deref(), r);
+            assert_ne!(Some(ids[i]), last.as_deref());
+            assert_eq!(s, [ids[i].to_string()]);
+        }
+        let (i, s) = next_random(&["x"], &["a".into(), "x".into()], Some("x"), 3);
+        assert_eq!((i, s), (0, vec!["x".to_string()]));
+    }
+
+    #[test]
+    fn pick_next_walks_a_collection_and_skips_animated() {
+        let store = Store::in_memory().unwrap();
+        let c = store.create_collection("Work").unwrap();
+        for url in ["https://x/a.jpg", "file:///v/b.mp4", "https://x/c.png"] {
+            let id = url.rsplit('/').next().unwrap().to_string();
+            store.add_to_collection(c, &Item { id, full_url: url.into(), ..Item::default() }).unwrap();
+        }
+        let auto = AutoConfig { pool: Pool::Collection, collection_id: Some(c), ..AutoConfig::default() };
+        let next = |video| pick_next(&store, &auto, video).unwrap().id;
+        assert_eq!([next(false), next(false), next(false)], ["a.jpg", "c.png", "a.jpg"]);
+        assert_eq!([next(true), next(true)], ["b.mp4", "c.png"]);
+        mark_shown(&store, "a.jpg").unwrap(); // applied by hand, Rotation kept on
+        assert_eq!(next(true), "b.mp4");
+        reset_progress(&store).unwrap();
+        assert_eq!(next(true), "a.jpg");
+        let empty = AutoConfig { pool: Pool::Favorites, ..AutoConfig::default() };
+        assert!(pick_next(&store, &empty, true).is_err());
     }
 
     #[test]
