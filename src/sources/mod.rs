@@ -5,6 +5,7 @@
 pub mod bing;
 pub mod custom;
 pub mod gifs;
+pub mod local;
 pub mod pexels;
 pub mod pixabay;
 pub mod reddit;
@@ -35,6 +36,8 @@ pub enum SourceKind {
     WallHere,
     WallpaperSafari,
     WallpaperCave,
+    /// Wallpapers already installed on this computer.
+    Local,
     /// Addresses the person added themselves.
     Custom,
 }
@@ -48,7 +51,7 @@ pub enum Auth {
 }
 
 impl SourceKind {
-    pub const ALL: [SourceKind; 14] = [
+    pub const ALL: [SourceKind; 15] = [
         SourceKind::Wallhaven,
         SourceKind::Unsplash,
         SourceKind::Pexels,
@@ -62,6 +65,7 @@ impl SourceKind {
         SourceKind::WallHere,
         SourceKind::WallpaperSafari,
         SourceKind::WallpaperCave,
+        SourceKind::Local,
         SourceKind::Custom,
     ];
 
@@ -81,6 +85,7 @@ impl SourceKind {
             SourceKind::WallHere => "wallhere",
             SourceKind::WallpaperSafari => "wallpapersafari",
             SourceKind::WallpaperCave => "wallpapercave",
+            SourceKind::Local => "local",
             SourceKind::Custom => "custom",
         }
     }
@@ -105,6 +110,7 @@ impl SourceKind {
             SourceKind::WallHere => "WallHere",
             SourceKind::WallpaperSafari => "WallpaperSafari",
             SourceKind::WallpaperCave => "Wallpaper Cave",
+            SourceKind::Local => "On this computer",
             SourceKind::Custom => "My sources",
         }
     }
@@ -121,6 +127,7 @@ impl SourceKind {
             SourceKind::WallHere => "Large searchable library. Pictures are up to 1600 px wide (the original needs the site's own download page). No key needed.",
             SourceKind::WallpaperSafari => "Themed pages of wallpapers. Your search words pick the closest page. No key needed.",
             SourceKind::WallpaperCave => "Fan-made albums: games, films, anime, teams. Search by album name, e.g. “forest” or “spider man”. No key needed.",
+            SourceKind::Local => "Wallpapers already installed here: your system's own (such as Fedora's and KDE's) and any you installed. Works offline.",
             SourceKind::Custom => "The websites and APIs you added yourself under “Your own sources” below.",
             SourceKind::Giphy => "GIFs (Filters → Videos & GIFs). Mostly small and short; best for fun. Needs a free API key.",
             SourceKind::Tenor => "GIFs (Filters → Videos & GIFs). Mostly small and short. Needs a free Google Cloud API key.",
@@ -312,6 +319,7 @@ pub async fn search(kind: SourceKind, http: &reqwest::Client, creds: &Creds, q: 
                 reddit::search(http, session, q).await
             }
             SourceKind::WallpapersCraft => wallpaperscraft::search(http, q).await,
+            SourceKind::Local => local::search(q).await,
             SourceKind::WallHere => sites::wallhere(http, q).await,
             SourceKind::WallpaperSafari => sites::safari(http, q).await,
             SourceKind::WallpaperCave => sites::cave(http, q).await,

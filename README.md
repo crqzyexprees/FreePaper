@@ -15,6 +15,7 @@ Written in Rust with [Slint](https://slint.dev) (GPU-rendered via Skia). Network
   | Wallhaven | nothing (optional API key unlocks NSFW) |
   | WallpapersCraft | nothing (pre-sized to your resolution; single-tag search) |
   | Bing daily | nothing (photo of the day, last ~2 weeks) |
+  | On this computer | nothing — the wallpapers your system already has (Fedora's, KDE's, ones you installed); works offline |
   | WallHere | nothing (pictures up to 1600 px wide) |
   | WallpaperSafari | nothing (search words pick the closest themed page) |
   | Wallpaper Cave | nothing (search by album name) |

@@ -769,8 +769,10 @@ impl App {
         let weak = self.ui.clone();
         let fut = self.spawn_io(async move {
             let item = sources::custom::with_full(&io.http, &item).await;
-            // Videos and GIFs can't be drawn here; show their still picture instead.
-            let (url, name) = if item.is_animated() {
+            // Videos and GIFs can't be drawn here, nor can JPEG XL / AVIF files
+            // (installed system wallpapers); show their still picture instead.
+            let undrawable = matches!(url_ext(&item.full_url), "jxl" | "avif");
+            let (url, name) = if item.is_animated() || undrawable {
                 (item.peek_url().to_string(), format!("{}-peek.{}", item.id, url_ext(item.peek_url())))
             } else {
                 (item.full_url.clone(), format!("{}.{}", item.id, url_ext(&item.full_url)))
