@@ -24,6 +24,8 @@ mod sources;
 mod store;
 mod theme;
 mod library;
+mod packs;
+mod packs_view;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -136,6 +138,7 @@ struct State {
     rotation_choices: Vec<(Pool, Option<i64>)>,
     /// A system tray exists, so closing the window hides instead of quitting.
     tray_available: bool,
+    packs: packs_view::PacksState,
     applying: bool,
     downloading: bool,
     config: Config,
@@ -304,7 +307,7 @@ impl App {
     fn sync_busy(&self) {
         if let Some(ui) = self.ui.upgrade() {
             let st = self.state.borrow();
-            ui.set_busy(st.view == 0 && st.loading());
+            ui.set_busy((st.view == 0 && st.loading()) || (st.view == packs_view::VIEW && st.packs.busy));
         }
     }
 
@@ -361,6 +364,9 @@ impl App {
     }
 
     fn search(self: &Rc<Self>) {
+        if self.state.borrow().view == packs_view::VIEW {
+            return self.packs_reload();
+        }
         let Some(ui) = self.ui.upgrade() else { return };
         let text = ui.get_query_text().trim().to_string();
         let choice = self.state.borrow().source_choices.get(ui.get_source_index() as usize).copied().flatten();
@@ -384,7 +390,7 @@ impl App {
             }
         };
         let videos = ui.get_media_index() == 1;
-        let kinds: Vec<SourceKind> = kinds.into_iter().filter(|k| !videos || k.has_videos()).collect();
+        let kinds: Vec<SourceKind> = kinds.into_iter().filter(|k| if videos { k.has_videos() } else { !k.animated_only() }).collect();
         ui.set_show_categories(match choice {
             Some(k) => k.has_categories(),
             None => kinds.contains(&SourceKind::Wallhaven),
@@ -418,7 +424,7 @@ impl App {
         }
         ui.set_scroll_y(0.0);
         ui.set_empty_text(if kinds.is_empty() && videos {
-            "Videos come from Pexels and Pixabay — add a free API key for either under ⚙ Settings → Advanced.".into()
+            "No video or GIF source is ready — switch on Wallsflow, or add a free API key for Pexels, Pixabay, Giphy or Tenor under ⚙ Settings → Advanced.".into()
         } else if kinds.is_empty() {
             "No sources are switched on and ready — open ⚙ Settings to choose sources or add API keys.".into()
         } else {
@@ -433,6 +439,9 @@ impl App {
     }
 
     fn load_more(self: &Rc<Self>) {
+        if self.state.borrow().view == packs_view::VIEW {
+            return self.packs_more();
+        }
         let ok = {
             let st = self.state.borrow();
             st.view == 0 && !st.loading() && st.cursors.iter().any(|c| c.has_more)
@@ -603,6 +612,10 @@ impl App {
         }
         st.view = view;
         ui.set_view(view);
+        if view == packs_view::VIEW {
+            drop(guard);
+            return self.packs_reload();
+        }
 
         if view == 0 {
             ui.set_tiles(ModelRc::from(st.browse.model.clone()));
@@ -828,6 +841,9 @@ impl App {
     }
 
     fn download_preview(self: &Rc<Self>) {
+        if self.state.borrow().view == packs_view::VIEW {
+            return;
+        }
         let item = {
             let mut st = self.state.borrow_mut();
             let Some(item) = st.preview.clone() else { return };
@@ -863,6 +879,9 @@ impl App {
     }
 
     fn apply_preview(self: &Rc<Self>) {
+        if self.state.borrow().view == packs_view::VIEW {
+            return self.pack_install();
+        }
         let (item, unsplash_key) = {
             let mut st = self.state.borrow_mut();
             if st.applying {
@@ -917,6 +936,9 @@ impl App {
     // ---- favorites ----
 
     fn toggle_favorite(&self, id: &str) {
+        if self.state.borrow().view == packs_view::VIEW {
+            return; // packs aren't wallpapers
+        }
         let Some(item) = self.state.borrow().find_item(id) else { return };
         let on = !self.state.borrow().favorites.contains(id);
         if let Err(e) = self.store.set_favorite(&item, on) {
@@ -1291,6 +1313,7 @@ fn main() -> Result<()> {
             pending_keep: None,
             rotation_choices: Vec::new(),
             tray_available,
+            packs: Default::default(),
             applying: false,
             downloading: false,
             reddit: config.reddit_session(),
@@ -1386,6 +1409,7 @@ fn main() -> Result<()> {
     on!(on_reddit_login, |a| a.reddit_login());
     on!(on_reddit_logout, |a| a.reddit_logout());
     library::wire(&ui, &app);
+    packs_view::wire(&ui, &app);
 
     app.refresh_source_choices();
     app.refresh_library();

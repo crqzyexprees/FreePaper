@@ -18,6 +18,7 @@ Rust + Slint (chosen over Python for responsiveness).
 - `src/sources/` — one adapter per site → normalised `model::Item`s; `SourceKind` enum lists them (add a variant + adapter to add a site)
   - keyless: `wallhaven`, `wallpaperscraft` (scraped tag pages; robots.txt disallows /search; 1 s crawl delay), `bing`
   - API key: `unsplash` (must ping `download_location` on download), `pexels`, `pixabay` (free API max 1280px)
+  - `gifs.rs` — animated-only sources, answered only when `Query::videos`: `giphy`, `tenor` (API keys; mp4 preferred over gif), `wallsflow` (scraped category listings, search word = category slug; robots.txt disallows search and the download endpoint; 1 s crawl delay; unknown category redirects home → empty)
   - `reddit` — per-user OAuth "installed app" flow, redirect `http://127.0.0.1:65010/callback`, refresh token in config
 - UI themes: `src/theme.rs` table of `Look` structs pushed into the Slint `Theme` global (colors, fonts, radius, texture index 0–4 → `ui/{paper,metal,stars,grunge,grid}`); Fluent `Palette.color-scheme` follows `Theme.dark`. Generic art-style names only — no franchise names/assets. Custom `PaperButton`/`PaperSwitch`/`PaperCheck`. Hover peek = medium image (`Item::preview_url`) revealed with a circular "water drop" clip
 - NSFW: opt-in `show_nsfw` in config → `Query::nsfw`; Wallhaven purity 110 without key / 111 with key, Reddit `over_18` posts
@@ -25,6 +26,7 @@ Rust + Slint (chosen over Python for responsiveness).
 - `src/autochange.rs` — the Rotation (see `docs/adr/0001`): `pick_next` (Collections in order, Favorites/Downloads random without repeats, progress in the store's `state` table), download + apply; systemd user timer `FreePaper-autochange.timer` running `FreePaper --next` only while Rotation is on and not paused; self-installed `.desktop` entry + icon (taskbar logo) and the autostart entry
 - `src/library.rs` — Library panel logic: Collections (incl. files from disk via kdialog/zenity, ffmpeg stills), Rotation pop-ups and rules, tray actions, first-launch theme chooser
 - `src/sources/videos.rs` — Pexels/Pixabay video wallpapers (`Query::videos`); `src/plasma.rs` applies videos/GIFs through the Smart Video Wallpaper Reborn plugin (`VideoUrls` JSON), GIF → mp4 via ffmpeg
+- Packs (view 5, Library → Desktop packs): `src/packs.rs` — OCS catalogue (`api.kde-look.org`), kinds per desktop (`XDG_CURRENT_DESKTOP`: KDE → colours/Plasma style/icons/cursors; GNOME → GTK/Shell/icons/cursors, untested), archive checks (`check_entries`, `scrub`), install under the home dir only, apply via `plasma-apply-*` / `gsettings`, previous value kept in the store's `state` table (`pack.prev.<kind>`) for Undo. Global Themes and widgets are deliberately excluded (they can carry scripts). `src/packs_view.rs` — the view's controller. `FREEPAPER_DRY_RUN` also stops pack applies
 - Tray: Slint `SystemTrayIcon` (`Tray` in `ui/app.slint`), only when `org.kde.StatusNotifierWatcher` exists; single instance via `$XDG_RUNTIME_DIR/FreePaper.sock` (`FREEPAPER_SECOND_INSTANCE=1` bypasses it for dev)
 - Vocabulary is in `GLOSSARY.md` (Source, Browse, Library, Collection, Rotation, Peek, Preview…) — use those words in UI text
 - **Testing caution:** sandboxing with `XDG_*_HOME` does NOT isolate Plasma — `--next` or Apply in a sandbox still changes the real desktop wallpaper. Always set `FREEPAPER_DRY_RUN=1` when testing anything that applies (it prints the Plasma script instead of sending it)
@@ -43,7 +45,8 @@ Rust + Slint (chosen over Python for responsiveness).
 - `FreePaper --next` — apply the next Rotation wallpaper headless; `FreePaper --tray` — start hidden in the tray
 
 ## Next
-- Animated: applying a video/GIF is untested end to end (plugin not installed on the dev machine); battery-aware pause is left to the plugin's own setting
+- Animated: the plugin (v2.17.0) is installed on the dev machine and plays an mp4 set by our script; applying from inside the app by clicking is still untried. Fedora's ffmpeg has no H.264 encoder, so GIFs become mpeg4 (software decoding). Battery-aware pause is left to the plugin's own setting
+- Packs: GNOME side untested; no list of installed packs or variant chooser yet
 - Wallpaper Engine files: import from a folder the person chooses (never Steam lookups); parked until such files exist
 - Sync between devices (parked)
 - Fullscreen detection (KWin script on Wayland)

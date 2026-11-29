@@ -1,6 +1,6 @@
 [package]
 name = "FreePaper"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
 edition = "2024"
 description = "Browse, download and apply wallpapers on KDE Plasma"
@@ -8,7 +8,7 @@ description = "Browse, download and apply wallpapers on KDE Plasma"
 [dependencies]
 anyhow = "1"
 dirs = "7"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 regex = "1"
 reqwest = { version = "0.13", features = ["json"] }
 rusqlite = { version = "0.43", features = ["bundled"] }

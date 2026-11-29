@@ -331,6 +331,7 @@ component TileCard {
     in property <Tile> tile;
     callback clicked();
     callback favorite-clicked();
+    in property <bool> hearts: true;
     // hover-to-peek: fires `peek(true)` after a short dwell, `peek(false)` on leave
     callback peek(bool);
 
@@ -431,7 +432,7 @@ component TileCard {
             x: parent.width - self.width - 12px;
             y: 12px;
             on: root.tile.favorite;
-            opacity: root.tile.favorite || root.hovered ? 1 : 0;
+            opacity: root.hearts && (root.tile.favorite || root.hovered) ? 1 : 0;
             animate opacity { duration: Motion.normal; easing: ease-out; }
             visible: self.opacity > 0.01;
             clicked => { root.favorite-clicked(); }
@@ -787,6 +788,13 @@ export component AppWindow inherits Window {
     callback reddit-logout();
     callback open-library();
     callback library-pick(int, int); // view, collection id
+    // Packs (view 5): desktop styling from the store
+    in property <bool> packs-available;
+    in property <[string]> pack-kinds;
+    in-out property <int> pack-kind-index: 0;
+    in property <bool> pack-can-undo;
+    callback pack-kind-changed();
+    callback pack-undo();
     callback collection-create(string);
     callback collection-rename(int, string);
     callback collection-delete(int);
@@ -806,7 +814,7 @@ export component AppWindow inherits Window {
     callback start-in-tray-toggled(bool);
 
     function maybe-load-more() {
-        if (root.view == 0 && !root.busy && root.tiles.length > 0
+        if ((root.view == 0 || root.view == 5) && !root.busy && root.tiles.length > 0
             && -grid.content-y + grid.visible-height > grid.content-height - 900px) {
             root.load-more();
         }
@@ -919,7 +927,7 @@ export component AppWindow inherits Window {
             }
             Text {
                 text: root.source-labels[root.source-index] + "  ·  " + root.sorting-labels[root.sorting-index]
-                    + (root.media-index == 1 ? "  ·  Videos" : "")
+                    + (root.media-index == 1 ? "  ·  Videos & GIFs" : "")
                     + (root.min-res-index > 0 ? "  ·  minimum resolution set" : "");
                 color: Theme.text-soft;
                 font-size: 13px;
@@ -939,7 +947,7 @@ export component AppWindow inherits Window {
                 selected => { root.search(); }
             }
             ComboBox {
-                model: ["Pictures", "Videos"];
+                model: ["Pictures", "Videos & GIFs"];
                 current-index <=> root.media-index;
                 selected => { root.search(); }
             }
@@ -987,12 +995,21 @@ export component AppWindow inherits Window {
                 text: "＋ Add files";
                 clicked => { root.collection-add-files(); }
             }
-            if root.view != 4: Text {
+            if root.view == 5 && root.pack-can-undo: PaperButton {
+                text: "↶ Undo last";
+                clicked => { root.pack-undo(); }
+            }
+            if root.view == 5: ComboBox {
+                model: root.pack-kinds;
+                current-index <=> root.pack-kind-index;
+                selected => { root.pack-kind-changed(); }
+            }
+            if root.view != 4 && root.view != 5: Text {
                 text: "Sort by";
                 color: Theme.text;
                 vertical-alignment: center;
             }
-            if root.view != 4: ComboBox {
+            if root.view != 4 && root.view != 5: ComboBox {
                 model: ["New", "Old", "Hot — most used", "Best — highest resolution", "Random", "By source"];
                 current-index <=> root.local-sort-index;
                 selected => { root.local-sort-changed(); }
@@ -1030,6 +1047,7 @@ export component AppWindow inherits Window {
                     width: grid.tile-w;
                     height: grid.tile-h;
                     tile: t;
+                    hearts: root.view != 5;
                     clicked => { root.open-tile(t.id); }
                     favorite-clicked => { root.toggle-favorite(t.id); }
                     // show the peek on the side away from this tile
@@ -1323,16 +1341,16 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                     }
                     Rectangle { width: 12px; }
-                    PaperButton {
+                    if root.view != 5: PaperButton {
                         text: root.preview-favorite ? "♥ Favorited" : "♡ Favorite";
                         clicked => { root.toggle-favorite(root.preview-id); }
                     }
-                    if root.view != 4: PaperButton {
+                    if root.view != 4 && root.view != 5: PaperButton {
                         text: root.downloading ? "Downloading…" : root.preview-downloaded ? "✓ Downloaded" : "⤓ Download";
                         enabled: !root.downloading && !root.preview-downloaded;
                         clicked => { root.download-preview(); }
                     }
-                    PaperButton {
+                    if root.view != 5: PaperButton {
                         text: "＋ Collection";
                         clicked => { root.open-picker(); }
                     }
@@ -1353,7 +1371,7 @@ export component AppWindow inherits Window {
                         clicked => { root.open-in-browser(); }
                     }
                     PaperButton {
-                        text: root.applying ? "Applying…" : "Set as wallpaper";
+                        text: root.view == 5 ? (root.applying ? "Installing…" : "Install & apply") : root.applying ? "Applying…" : "Set as wallpaper";
                         accent: true;
                         enabled: !root.applying;
                         clicked => { root.apply-preview(); }
@@ -1781,6 +1799,11 @@ export component AppWindow inherits Window {
                     text: "↺  History";
                     selected: root.view == 3;
                     clicked => { root.library-pick(3, -1); }
+                }
+                if root.packs-available: LibraryRow {
+                    text: "◈  Desktop packs";
+                    selected: root.view == 5;
+                    clicked => { root.library-pick(5, -1); }
                 }
 
                 DashedRule { }

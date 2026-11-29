@@ -62,7 +62,10 @@ impl Item {
     }
 
     pub fn info(&self) -> String {
-        let mut parts = vec![format!("{}×{}", self.width, self.height)];
+        let mut parts = Vec::new();
+        if self.width > 0 {
+            parts.push(format!("{}×{}", self.width, self.height));
+        }
         if self.file_size > 0 {
             parts.push(human_size(self.file_size));
         }

@@ -3,6 +3,7 @@
 //! into `search()` below. Settings, the source picker and "All sources" pick it up.
 
 pub mod bing;
+pub mod gifs;
 pub mod pexels;
 pub mod pixabay;
 pub mod reddit;
@@ -26,6 +27,9 @@ pub enum SourceKind {
     Reddit,
     WallpapersCraft,
     Bing,
+    Giphy,
+    Tenor,
+    Wallsflow,
 }
 
 /// What a source needs before it can be used.
@@ -37,7 +41,7 @@ pub enum Auth {
 }
 
 impl SourceKind {
-    pub const ALL: [SourceKind; 7] = [
+    pub const ALL: [SourceKind; 10] = [
         SourceKind::Wallhaven,
         SourceKind::Unsplash,
         SourceKind::Pexels,
@@ -45,6 +49,9 @@ impl SourceKind {
         SourceKind::Reddit,
         SourceKind::WallpapersCraft,
         SourceKind::Bing,
+        SourceKind::Giphy,
+        SourceKind::Tenor,
+        SourceKind::Wallsflow,
     ];
 
     /// Stable id used in config files and item ids.
@@ -57,6 +64,9 @@ impl SourceKind {
             SourceKind::Reddit => "reddit",
             SourceKind::WallpapersCraft => "wallpaperscraft",
             SourceKind::Bing => "bing",
+            SourceKind::Giphy => "giphy",
+            SourceKind::Tenor => "tenor",
+            SourceKind::Wallsflow => "wallsflow",
         }
     }
 
@@ -74,6 +84,9 @@ impl SourceKind {
             SourceKind::Reddit => "Reddit",
             SourceKind::WallpapersCraft => "WallpapersCraft",
             SourceKind::Bing => "Bing daily",
+            SourceKind::Giphy => "Giphy",
+            SourceKind::Tenor => "Tenor",
+            SourceKind::Wallsflow => "Wallsflow",
         }
     }
 
@@ -86,12 +99,19 @@ impl SourceKind {
             SourceKind::Reddit => "Latest posts from subreddits you choose, using your own Reddit login.",
             SourceKind::WallpapersCraft => "Wallpapers pre-sized to your resolution. Single-tag search. No key needed.",
             SourceKind::Bing => "Bing's photo of the day for the last ~2 weeks. Ignores search text.",
+            SourceKind::Giphy => "GIFs (Filters → Videos & GIFs). Mostly small and short; best for fun. Needs a free API key.",
+            SourceKind::Tenor => "GIFs (Filters → Videos & GIFs). Mostly small and short. Needs a free Google Cloud API key.",
+            SourceKind::Wallsflow => {
+                "Live wallpapers, many in 4K (Filters → Videos & GIFs). Search by one category: anime, games, nature, space, cars… Personal use only. No key needed."
+            }
         }
     }
 
     pub fn auth(self) -> Auth {
         match self {
-            SourceKind::Unsplash | SourceKind::Pexels | SourceKind::Pixabay => Auth::ApiKey,
+            SourceKind::Unsplash | SourceKind::Pexels | SourceKind::Pixabay | SourceKind::Giphy | SourceKind::Tenor => {
+                Auth::ApiKey
+            }
             SourceKind::Reddit => Auth::RedditLogin,
             _ => Auth::None,
         }
@@ -107,6 +127,7 @@ impl SourceKind {
         match self {
             SourceKind::Wallhaven => "NSFW: needs your free Wallhaven API key (wallhaven.cc → Settings → Account → API Key).",
             SourceKind::Reddit => "NSFW: shows NSFW posts only if your Reddit account allows them.",
+            SourceKind::Giphy | SourceKind::Tenor => "NSFW: switching it on loosens the content filter; nothing explicit is offered.",
             _ => "SFW only — this source doesn't offer NSFW content.",
         }
     }
@@ -119,6 +140,8 @@ impl SourceKind {
             SourceKind::Pexels => "https://www.pexels.com/api/",
             SourceKind::Pixabay => "https://pixabay.com/api/docs/",
             SourceKind::Reddit => "https://www.reddit.com/prefs/apps",
+            SourceKind::Giphy => "https://developers.giphy.com/dashboard/",
+            SourceKind::Tenor => "https://developers.google.com/tenor/guides/quickstart",
             _ => "",
         }
     }
@@ -136,7 +159,12 @@ impl SourceKind {
 
     /// Offers video wallpapers as well as pictures.
     pub fn has_videos(self) -> bool {
-        matches!(self, SourceKind::Pexels | SourceKind::Pixabay)
+        matches!(self, SourceKind::Pexels | SourceKind::Pixabay) || self.animated_only()
+    }
+
+    /// Has nothing but GIFs/videos, so it sits out picture searches.
+    pub fn animated_only(self) -> bool {
+        matches!(self, SourceKind::Giphy | SourceKind::Tenor | SourceKind::Wallsflow)
     }
 }
 
@@ -243,6 +271,10 @@ pub async fn search(kind: SourceKind, http: &reqwest::Client, creds: &Creds, q: 
         match kind {
             SourceKind::Pexels if q.videos => videos::pexels(http, key()?, q).await,
             SourceKind::Pixabay if q.videos => videos::pixabay(http, key()?, q).await,
+            SourceKind::Giphy if q.videos => gifs::giphy(http, key()?, q).await,
+            SourceKind::Tenor if q.videos => gifs::tenor(http, key()?, q).await,
+            SourceKind::Wallsflow if q.videos => gifs::wallsflow(http, q).await,
+            SourceKind::Giphy | SourceKind::Tenor | SourceKind::Wallsflow => Ok(Page::empty()),
             _ if q.videos => Ok(Page::empty()),
             SourceKind::Wallhaven => wallhaven::search(http, creds.key.as_deref(), q).await,
             SourceKind::Unsplash => unsplash::search(http, key()?, q).await,
@@ -260,7 +292,7 @@ pub async fn search(kind: SourceKind, http: &reqwest::Client, creds: &Creds, q: 
 }
 
 /// Turn HTTP errors into messages a user can act on.
-async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
+pub(crate) async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);

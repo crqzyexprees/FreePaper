@@ -19,14 +19,19 @@ Written in Rust with [Slint](https://slint.dev) (GPU-rendered via Skia). Network
   | Pexels | free API key |
   | Pixabay | free API key (free tier: max 1280 px) |
   | Reddit | your own Reddit login (see below) |
+  | Wallsflow | nothing (live wallpapers; search by one category; personal use only) |
+  | Giphy | free API key (GIFs) |
+  | Tenor | free Google Cloud API key (GIFs) |
 
 - Pick which sources to use, and add API keys, in **⚙ Settings → Advanced**. Keys are stored only on your device.
 - A thumbnail grid with infinite scroll. Sorting, source, minimum resolution and Wallhaven categories sit behind one **Filters** button; choose 2–6 wallpapers per row (or auto) in Settings.
 - **Themes:** on first launch you choose a look: Simple (light or dark), Rustic Paper / Rustic Night, or an art-style theme: Steel Titan (mecha), Amber Void (deep space), Crimson Gothic (demon hunter), Neon Night (cyberpunk), Machine Wilds (primal frontier). Change it any time in ⚙ Settings; themes with both forms get a Dark mode switch.
+- **Videos & GIFs:** choose *Videos & GIFs* under Filters to search Wallsflow, Pexels, Pixabay, Giphy and Tenor. Playing one as the wallpaper needs the free [Smart Video Wallpaper Reborn](https://store.kde.org/p/2139746) Plasma plugin; Settings shows whether it is installed.
+- **Desktop packs** (Library → Desktop packs): browse the KDE Store for colour schemes, Plasma styles, icons and cursors on KDE, or GTK themes, Shell themes, icons and cursors on GNOME. *Install & apply* puts the pack in your own folders and switches to it; *Undo last* goes back. Global Themes and widgets are not offered because they can contain scripts.
 - **Hover peek:** rest the pointer on a wallpaper to see it bigger. The sharp image spreads in from the centre like a water drop once it has loaded.
 - **⟳ Refresh** reloads the results. Favorites, Downloads and History can be sorted by New, Old, Hot (most often applied), Best (highest resolution), Random, or By source.
 - **Preview:** shows the thumbnail instantly, then cross-fades to the full image. Press Enter to set it as the wallpaper, F to favorite it, D to download it, Esc to close.
-- **NSFW is off by default.** Turn it on in ⚙ Settings. It only affects Wallhaven (with your own API key) and Reddit (if your account allows it); the other sources are always safe-for-work.
+- **NSFW is off by default.** Turn it on in ⚙ Settings. It affects Wallhaven (with your own API key) and Reddit (if your account allows it), and loosens the content filter on Giphy and Tenor; the other sources are always safe-for-work.
 - **Download** wallpapers to `~/Pictures/FreePaper/`, with Favorites, Downloads and History tabs.
 - **Library:** one button slides in your Favorites, Downloads, History and **Collections** (named groups you hand-pick with “＋ Collection”, or fill with pictures, GIFs and videos from your own disk).
 - **Rotation (off by default):** your wallpaper stays exactly as you set it. Switch Rotation on in the Library and choose what to cycle through (Favorites, Downloads or one Collection) and how often (15 minutes to 24 hours). It runs as a systemd user timer (`FreePaper --next`), so it keeps working when FreePaper is closed. Applying a wallpaper from outside the set switches it off.

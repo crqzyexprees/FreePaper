@@ -55,3 +55,7 @@ _Avoid_: List, playlist, album, folder
 **Library**:
 Everything a person has kept: Favorites, Downloads, History and Collections.
 _Avoid_: My wallpapers, saved, local
+
+**Pack**:
+A downloadable piece of desktop styling from the store — a colour scheme, Plasma style, icon set, cursor set, app (GTK) theme or Shell theme. Packs change how the desktop looks, not FreePaper itself.
+_Avoid_: Theme (that is FreePaper's own look), rice, skin
