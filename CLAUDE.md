@@ -58,6 +58,7 @@ Rust + Slint (chosen over Python for responsiveness).
 - `cargo run --release` (use release to judge smoothness)
 - `cargo test` — unit tests; `cargo test -- --ignored --nocapture` also hits live sites + a read-only plasmashell D-Bus call
 - Scroll benchmark (`FREEPAPER_BENCH=<words>` benchmarks a search for those words; failed thumbnails print as `thumbnail <id>: …`): `FREEPAPER_BENCH=1 SLINT_DEBUG_PERFORMANCE=refresh_full_speed,console ./target/release/FreePaper` (auto-scrolls; prints FPS)
+- `FreePaper --apply <file>` — set a picture, GIF or video file as the wallpaper and exit
 - `FreePaper --next` — apply the next Rotation wallpaper headless; `FreePaper --tray` — start hidden in the tray
 
 ## Next

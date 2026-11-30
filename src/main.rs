@@ -1328,6 +1328,17 @@ fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--next") {
         return run_headless_next();
     }
+    // `FreePaper --apply <file>`: set a picture, GIF or video on disk as the wallpaper and exit.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(at) = args.iter().position(|a| a == "--apply") {
+        use anyhow::Context as _;
+        let file = args.get(at + 1).context("--apply needs a file")?;
+        let file = std::fs::canonicalize(file).with_context(|| format!("no such file: {file}"))?;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(plasma::apply(&file))?;
+        println!("Wallpaper set: {}", file.display());
+        return Ok(());
+    }
     let start_hidden = std::env::args().any(|a| a == "--tray");
 
     let rt = tokio::runtime::Builder::new_multi_thread()
