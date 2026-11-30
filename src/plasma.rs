@@ -73,11 +73,51 @@ for (const d of desktops()) {{
     )
 }
 
+/// Below this many frames a second a GIF looks like a slideshow on the desktop.
+const SMOOTH_BELOW_FPS: f64 = 30.0;
+const SMOOTH_FPS: u32 = 60;
+
+/// "50/7" → 7.14
+pub fn parse_rate(text: &str) -> Option<f64> {
+    let (n, d) = text.trim().split_once('/')?;
+    let (n, d): (f64, f64) = (n.parse().ok()?, d.parse().ok()?);
+    (d > 0.0 && n > 0.0).then_some(n / d)
+}
+
+/// How many frames a second the file plays at, if ffprobe can tell.
+async fn frame_rate(file: &Path) -> Option<f64> {
+    let out = tokio::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=avg_frame_rate", "-of", "csv=p=0"])
+        .arg(file)
+        .output()
+        .await
+        .ok()?;
+    parse_rate(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The ffmpeg picture filters for the conversion. Slow GIFs get in-between
+/// frames (each one a blend of its neighbours) up to 60 a second, so motion
+/// fades instead of jumping. Real motion estimation looks better but takes
+/// about twenty minutes a GIF.
+pub fn gif_filters(fps: Option<f64>) -> String {
+    // even dimensions + yuv420p so every player accepts it
+    let even = "scale=trunc(iw/2)*2:trunc(ih/2)*2";
+    match fps {
+        Some(f) if f < SMOOTH_BELOW_FPS => format!("minterpolate=fps={SMOOTH_FPS}:mi_mode=blend,{even}"),
+        _ => even.to_string(),
+    }
+}
+
 /// Plasma's video plugin can't play GIFs, so turn one into an mp4 next to it (once).
 async fn gif_to_mp4(gif: &Path) -> Result<PathBuf> {
     let mp4 = gif.with_extension("gif.mp4");
+    let filters = gif_filters(frame_rate(gif).await);
     if tokio::fs::try_exists(&mp4).await.unwrap_or(false) {
-        return Ok(mp4);
+        // a conversion made before smoothing existed is done again
+        let stale = filters.contains("minterpolate") && frame_rate(&mp4).await.is_some_and(|f| f < SMOOTH_BELOW_FPS);
+        if !stale {
+            return Ok(mp4);
+        }
     }
     let tmp = gif.with_extension("gif.tmp.mp4");
     // Formats the graphics chip can decode, best first; ffmpeg's own default for
@@ -89,8 +129,7 @@ async fn gif_to_mp4(gif: &Path) -> Result<PathBuf> {
         if let Some(codec) = codec {
             cmd.args(["-c:v", codec]);
         }
-        // even dimensions + yuv420p so every player accepts it
-        cmd.args(["-movflags", "+faststart", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]).arg(&tmp);
+        cmd.args(["-movflags", "+faststart", "-pix_fmt", "yuv420p", "-vf", &filters]).arg(&tmp);
         let out = cmd.output().await.context("running ffmpeg (needed to use a GIF as a wallpaper)")?;
         if out.status.success() {
             last_error.clear();
@@ -122,6 +161,14 @@ pub async fn apply(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_gifs_get_in_between_frames() {
+        assert!((parse_rate("50/7\n").unwrap() - 7.14).abs() < 0.01);
+        assert_eq!(parse_rate("0/0"), None);
+        assert!(gif_filters(Some(7.14)).starts_with("minterpolate=fps=60:mi_mode=blend,scale="));
+        assert!(gif_filters(Some(50.0)).starts_with("scale=") && gif_filters(None).starts_with("scale="));
+    }
 
     #[test]
     fn video_script_embeds_playlist_json() {
