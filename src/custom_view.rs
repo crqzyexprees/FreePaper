@@ -1,4 +1,4 @@
-//! Settings → Advanced → "Your own sources": add a website, an API, or both.
+//! Settings → Advanced → "My sources": add a website, an API, or both.
 
 use std::rc::Rc;
 

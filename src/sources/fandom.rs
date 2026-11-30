@@ -256,13 +256,16 @@ pub fn moewalls_parse(html: &str, page: u32) -> Page {
         .filter(|c| seen.insert(c[5].to_string()))
         .map(|c| {
             let (year, month, name) = (&c[3], &c[4], &c[5]);
-            let thumb = format!("https://moewalls.com/wp-content/uploads/{year}/{month}/{name}-thumb-728x410.jpg");
+            // the page lists the 364 px still; a 728 px one exists for most, not all,
+            // so only the Peek asks for it
+            let uploads = format!("https://moewalls.com/wp-content/uploads/{year}/{month}/{name}");
+            let (thumb, bigger) = (format!("{uploads}-thumb-364x205.jpg"), format!("{uploads}-thumb-728x410.jpg"));
             Item {
                 id: format!("moewalls-{name}"),
                 source: "moewalls".into(),
                 page_url: c[2].to_string(),
                 full_url: format!("https://moewalls.com/wp-content/uploads/preview/{year}/{name}-preview.webm"),
-                preview_url: thumb.clone(),
+                preview_url: bigger,
                 thumb_url: thumb,
                 width: 1280,
                 height: 720,
@@ -357,7 +360,7 @@ mod tests {
         let page = moewalls_parse(html, 1);
         let it = &page.items[0];
         assert_eq!(it.full_url, "https://moewalls.com/wp-content/uploads/preview/2026/naruto-sunset-preview.webm");
-        assert_eq!(it.thumb_url, "https://moewalls.com/wp-content/uploads/2026/11/naruto-sunset-thumb-728x410.jpg");
+        assert_eq!(it.thumb_url, "https://moewalls.com/wp-content/uploads/2026/11/naruto-sunset-thumb-364x205.jpg");
         assert_eq!(it.category, "Naruto Sunset Over Konoha");
         assert!(it.is_animated() && page.has_more);
     }

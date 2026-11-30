@@ -601,18 +601,18 @@ pub async fn fetch(http: &reqwest::Client, src: &CustomSource, text: &str, page:
     Ok((from_html(&html, &base, &src.name), Shape::WebPage))
 }
 
-/// What one source's page adds to a search. A page that is mostly GIFs and videos
-/// is a GIF site: it shows them whichever kind is being browsed, since the person
-/// added it for those (its few stills are logos and buttons). Any other page shows
-/// stills when pictures are browsed and its moving ones when those are.
+/// What one source's page adds to a search: its pictures when Pictures are
+/// browsed, its animated wallpapers when those are, all of it for Everything.
 fn for_mode(items: Vec<Item>, videos: bool, everything: bool) -> Vec<Item> {
     if everything {
         return items;
     }
-    let moving = items.iter().filter(|i| i.is_animated()).count();
-    let want_moving = videos || moving * 2 > items.len();
-    items.into_iter().filter(|i| i.is_animated() == want_moving).collect()
+    items.into_iter().filter(|i| i.is_animated() == videos).collect()
 }
+
+/// How many Own sources had animated wallpapers but no pictures to show on the
+/// last Pictures search — Browse says so, or such a source would just look empty.
+pub static ONLY_ANIMATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// One page from every added source, mixed together.
 pub async fn search(http: &reqwest::Client, list: &[CustomSource], q: &Query) -> Result<Page> {
@@ -628,15 +628,26 @@ pub async fn search(http: &reqwest::Client, list: &[CustomSource], q: &Query) ->
         }));
     }
     let (mut lists, mut errors, mut has_more) = (Vec::new(), Vec::new(), false);
+    let mut only_animated = 0;
     for job in jobs {
         let (src, result) = job.await?;
         match result {
             Ok((items, _)) => {
                 has_more |= src.url.contains("{page}") && !items.is_empty();
-                lists.push(for_mode(items, q.videos, q.everything));
+                let moving = items.iter().filter(|i| i.is_animated()).count();
+                // mostly animated: a GIF page, whose few stills are logos and buttons
+                if !q.videos && !q.everything && moving * 2 > items.len() {
+                    only_animated += 1;
+                    lists.push(Vec::new());
+                } else {
+                    lists.push(for_mode(items, q.videos, q.everything));
+                }
             }
             Err(e) => errors.push(format!("{}: {e:#}", src.name)),
         }
+    }
+    if q.page <= 1 {
+        ONLY_ANIMATED.store(only_animated, std::sync::atomic::Ordering::Relaxed);
     }
     if lists.is_empty() && !errors.is_empty() {
         bail!("{}", errors.join("; "));
@@ -755,9 +766,9 @@ mod tests {
     fn gif_sites() {
         let it = |url: &str| Item { full_url: url.into(), ..Item::default() };
         let names = |v: Vec<Item>| v.into_iter().map(|i| i.full_url).collect::<Vec<_>>();
-        // a GIF site shows its GIFs even while pictures are browsed, minus its decorations
+        // each kind shows only its own; Everything shows all
         let gif_site = || vec![it("a.gif"), it("logo.png"), it("b.mp4")];
-        assert_eq!(names(for_mode(gif_site(), false, false)), ["a.gif", "b.mp4"]);
+        assert_eq!(names(for_mode(gif_site(), false, false)), ["logo.png"]);
         assert_eq!(names(for_mode(gif_site(), true, false)), ["a.gif", "b.mp4"]);
         // a picture site keeps the two kinds apart
         let mixed = || vec![it("a.jpg"), it("b.jpg"), it("c.gif")];

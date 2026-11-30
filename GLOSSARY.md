@@ -8,9 +8,21 @@ A desktop app that gathers wallpapers from many places, lets a person collect th
 Anywhere wallpapers come from, whether a searchable library, a daily photo feed, or a person's own Reddit subscriptions.
 _Avoid_: Site, website, provider
 
+**Own source**:
+A Source a person added themselves by giving its address, as opposed to one that comes with the app. Together they are listed as "My sources".
+_Avoid_: Custom source, your own sources, user source
+
 **Browse**:
-The view showing wallpapers currently offered by the selected Sources.
-_Avoid_: Refresh (that is an action, not a place), search results, home
+The view showing wallpapers currently offered by the selected Sources. It is the app's home: the logo leads back to it.
+_Avoid_: Refresh (that is an action, not a place), search results, home page
+
+**Animated wallpaper**:
+A wallpaper that moves, whether its file is a GIF or a video. It never plays sound.
+_Avoid_: Live wallpaper, GIF (as a word for all of them), motion
+
+**Browse kind**:
+Which wallpapers Browse shows: Pictures, Animated, or Everything.
+_Avoid_: Mode, media type, filter
 
 **Refresh**:
 Asking the Sources again for what Browse shows.

@@ -127,6 +127,20 @@ impl Store {
         Ok(())
     }
 
+    /// Forget a download; returns where its file was.
+    pub fn remove_download(&self, id: &str) -> Result<Option<std::path::PathBuf>> {
+        let path: Option<String> =
+            self.conn.query_row("SELECT path FROM downloads WHERE id = ?1", params![id], |r| r.get(0)).ok();
+        self.conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        Ok(path.map(Into::into))
+    }
+
+    /// Whether a wallpaper has ever been applied or sits in a Collection.
+    pub fn in_use(&self, id: &str) -> bool {
+        let found = |sql: &str| self.conn.query_row(sql, params![id], |_| Ok(())).is_ok();
+        found("SELECT 1 FROM history WHERE id = ?1 LIMIT 1") || found("SELECT 1 FROM collection_items WHERE id = ?1 LIMIT 1")
+    }
+
     /// Every file path the Downloads list already knows.
     pub fn download_paths(&self) -> Result<std::collections::HashSet<String>> {
         let mut stmt = self.conn.prepare("SELECT path FROM downloads")?;
@@ -276,6 +290,19 @@ mod tests {
             file_size: 1,
             ..Item::default()
         }
+    }
+
+    #[test]
+    fn downloads_can_be_forgotten_and_use_is_known() {
+        let s = Store::in_memory().unwrap();
+        let it = Item { id: "a".into(), ..Item::default() };
+        s.add_download(&it, Path::new("/tmp/a.jpg")).unwrap();
+        assert!(!s.in_use("a"));
+        s.add_history(&it).unwrap();
+        assert!(s.in_use("a"));
+        assert_eq!(s.remove_download("a").unwrap(), Some("/tmp/a.jpg".into()));
+        assert_eq!(s.remove_download("a").unwrap(), None);
+        assert!(s.download_paths().unwrap().is_empty());
     }
 
     #[test]

@@ -739,6 +739,8 @@ export component AppWindow inherits Window {
 
     // grid layout, shared with the code that places the tiles
     out property <int> grid-cols: grid.cols;
+    // what a tile adds to its column besides the photo (mat + gap), in photo widths
+    out property <float> grid-extra: (14px + grid.gap) / max(1px, grid.photo-w);
     callback grid-cols-changed();
     in property <float> grid-top;
     in property <int> grid-count;
@@ -797,7 +799,7 @@ export component AppWindow inherits Window {
     // what the grid is showing when it isn't Browse
     in property <string> view-title;
     in-out property <bool> filters-open;
-    in-out property <int> media-index: 0; // 0 pictures, 1 videos & GIFs, 2 everything
+    in-out property <int> media-index: 0; // Browse kind: 0 Pictures, 1 Animated, 2 Everything
 
     // library
     in-out property <bool> library-open;
@@ -859,7 +861,7 @@ export component AppWindow inherits Window {
     in property <bool> pack-risky;
     in-out property <bool> pack-risk-ok;
     callback show-local();
-    // Your own sources (Settings → Advanced)
+    // My sources (Settings → Advanced)
     in property <[CustomRow]> custom-sources;
     in-out property <string> custom-name;
     in-out property <string> custom-website;
@@ -1030,7 +1032,7 @@ export component AppWindow inherits Window {
             }
             Text {
                 text: root.source-labels[root.source-index] + "  ·  " + root.sorting-labels[root.sorting-index]
-                    + (root.media-index == 1 ? "  ·  Videos & GIFs" : root.media-index == 2 ? "  ·  Pictures, videos & GIFs" : "")
+                    + (root.media-index == 1 ? "  ·  Animated" : root.media-index == 2 ? "  ·  Everything" : "")
                     + (root.min-res-index > 0 ? "  ·  minimum resolution set" : "");
                 color: Theme.text-soft;
                 font-size: 13px;
@@ -1050,7 +1052,7 @@ export component AppWindow inherits Window {
                 selected => { root.search(); }
             }
             ComboBox {
-                model: ["Pictures", "Videos & GIFs", "Everything"];
+                model: ["Pictures", "Animated", "Everything"];
                 current-index <=> root.media-index;
                 selected => { root.search(); }
             }
@@ -1134,6 +1136,8 @@ export component AppWindow inherits Window {
                 // the photo sits inside a 7px mat
                 property <length> photo-w: self.tile-w - 14px;
                 changed cols => { root.grid-cols-changed(); }
+                // which column is shortest depends on the tile width too
+                changed photo-w => { root.grid-cols-changed(); }
 
                 width: 100%;
                 height: 100%;
@@ -1818,7 +1822,7 @@ export component AppWindow inherits Window {
 
                         Rectangle { height: 4px; }
                         DashedRule { }
-                        SectionTitle { text: "Your own sources"; }
+                        SectionTitle { text: "My sources"; }
                         Note {
                             text: "Add any site yourself. Website: the address of a page that shows wallpapers — FreePaper reads the pictures, GIFs and videos on it. API: an address that answers programs directly, if the site offers one. Fill in either, or both.";
                         }

@@ -99,8 +99,8 @@ impl Listing {
 
     /// Work out where every tile sits for a grid `cols` wide and move the ones
     /// that are somewhere else. Returns the tallest column's (tiles, ratios summed).
-    fn relayout(&self, cols: usize) -> (i32, f32) {
-        let (places, bottom) = pack_columns(self.items.iter().map(tile_ratio), cols);
+    fn relayout(&self, cols: usize, extra: f32) -> (i32, f32) {
+        let (places, bottom) = pack_columns(self.items.iter().map(tile_ratio), cols, extra);
         for (row, (col, above, top)) in places.into_iter().enumerate() {
             let Some(mut tile) = self.model.row_data(row) else { break };
             let ratio = tile_ratio(&self.items[row]);
@@ -135,11 +135,15 @@ struct Cursor {
     total: Option<u64>,
     empty_pages: u32,
     error: Option<String>,
+    /// the source itself has more pages (`has_more` also counts `held`)
+    source_more: bool,
+    /// Everything: animated wallpapers over the per-page cap, shown with later pages
+    held: std::collections::VecDeque<Item>,
 }
 
 impl Cursor {
     fn new(kind: SourceKind, videos: bool) -> Self {
-        Cursor { kind, videos, page: 1, cursor: None, has_more: true, busy: false, count: 0, total: None, empty_pages: 0, error: None }
+        Cursor { kind, videos, page: 1, cursor: None, has_more: true, busy: false, count: 0, total: None, empty_pages: 0, error: None, source_more: true, held: Default::default() }
     }
 }
 
@@ -254,13 +258,20 @@ fn tile_ratio(item: &Item) -> f32 {
     ratio.clamp(0.42, 2.0)
 }
 
+/// Store key saying a wallpaper's file was saved because it was favorited.
+fn kept_key(id: &str) -> String {
+    format!("favorite.kept.{id}")
+}
+
+/// A short, stable mark of an address (FNV-1a), for cache file names.
+fn url_mark(url: &str) -> u32 {
+    url.bytes().fold(0x811c9dc5, |h, b| (h ^ b as u32).wrapping_mul(0x01000193))
+}
+
 /// Height ÷ width of a picture that size for the Peek, or `fallback` if unknown.
 fn shape_of(width: u32, height: u32, fallback: f32) -> f32 {
     if width == 0 || height == 0 { fallback } else { (height as f32 / width as f32).clamp(0.3, 2.2) }
 }
-
-/// A mat plus the gap, in photo widths (roughly): what a tile adds besides its photo.
-const TILE_EXTRA: f32 = 0.1;
 
 /// Where a tile sits: (column, tiles above it, their ratios summed).
 type Place = (i32, i32, f32);
@@ -268,10 +279,11 @@ type Place = (i32, i32, f32);
 /// Put tiles into `cols` columns, each new tile under the shortest column.
 /// Returns (column, tiles above, their ratios summed) per tile, and the same
 /// two numbers for the tallest column's bottom.
-fn pack_columns(ratios: impl Iterator<Item = f32>, cols: usize) -> (Vec<Place>, (i32, f32)) {
+fn pack_columns(ratios: impl Iterator<Item = f32>, cols: usize, extra: f32) -> (Vec<Place>, (i32, f32)) {
     let cols = cols.max(1);
     let mut columns = vec![(0i32, 0f32); cols];
-    let height = |c: &(i32, f32)| c.1 + c.0 as f32 * TILE_EXTRA;
+    // `extra`: what each tile adds besides its photo (mat + gap), in photo widths
+    let height = |c: &(i32, f32)| c.1 + c.0 as f32 * extra;
     let mut places = Vec::new();
     for ratio in ratios {
         let mut at = 0;
@@ -424,6 +436,10 @@ struct App {
     motion: RefCell<Vec<Image>>,
     /// the frames are playing in the hover Peek rather than the Preview
     motion_in_peek: std::cell::Cell<bool>,
+    /// Favorites whose files are being saved right now, so none is fetched twice.
+    saving: RefCell<HashSet<String>>,
+    /// the frames still being read; stopped when nobody is waiting for them
+    motion_task: RefCell<Option<tokio::task::AbortHandle>>,
     motion_timer: slint::Timer,
     /// Holds arriving pages briefly so sources can be mixed together.
     mix_timer: slint::Timer,
@@ -491,8 +507,20 @@ impl App {
         }
         for c in &st.cursors {
             if let Some(err) = &c.error {
-                parts.push(format!("⚠ {}: {err}", c.kind.name()));
+                let part = format!("⚠ {}: {err}", c.kind.name());
+                if !parts.contains(&part) {
+                    parts.push(part);
+                }
             }
+        }
+        // a GIF page among My sources would otherwise just look empty
+        let pictures_only = st.query.as_ref().is_some_and(|q| !q.videos && !q.everything);
+        let hidden = sources::custom::ONLY_ANIMATED.load(std::sync::atomic::Ordering::Relaxed);
+        if pictures_only && hidden > 0 && st.cursors.iter().any(|c| c.kind == SourceKind::Custom && !c.busy) {
+            parts.push(format!(
+                "{hidden} of your sources {} only animated wallpapers — choose Animated or Everything in Filters",
+                if hidden == 1 { "has" } else { "have" }
+            ));
         }
         parts.join("  ·  ")
     }
@@ -526,6 +554,7 @@ impl App {
             return self.packs_reload();
         }
         let Some(ui) = self.ui.upgrade() else { return };
+        self.end_peek();
         let text = ui.get_query_text().trim().to_string();
         let choice = self.state.borrow().source_choices.get(ui.get_source_index() as usize).copied().flatten();
 
@@ -550,6 +579,10 @@ impl App {
         // 0 pictures, 1 videos & GIFs, 2 everything
         let mode = ui.get_media_index();
         let (videos, everything) = (mode == 1, mode == 2);
+        if self.state.borrow().config.browse_kind != mode as u32 {
+            self.state.borrow_mut().config.browse_kind = mode as u32;
+            self.save_config();
+        }
         let asks = source_asks(&kinds, mode);
         let kinds: Vec<SourceKind> = kinds.into_iter().filter(|k| asks.iter().any(|(a, _)| a == k)).collect();
         ui.set_show_categories(match choice {
@@ -616,13 +649,26 @@ impl App {
 
     /// Request the next page from every source that has more.
     fn fetch_more(self: &Rc<Self>) {
-        let (jobs, generation) = {
+        let (jobs, generation, served) = {
             let mut guard = self.state.borrow_mut();
             let st = &mut *guard;
             let Some(base) = st.query.clone() else { return };
             let mut jobs = Vec::new();
+            let mut served = false;
             for (idx, c) in st.cursors.iter_mut().enumerate() {
-                if c.has_more && !c.busy {
+                // wallpapers held back earlier come first: no need to ask the source yet
+                if !c.busy && !c.held.is_empty() && (c.held.len() >= MIXED_ANIMATED_MAX || !c.source_more) {
+                    let n = c.held.len().min(MIXED_ANIMATED_MAX);
+                    let batch: Vec<Item> = c.held.drain(..n).collect();
+                    c.count += batch.len();
+                    c.has_more = c.source_more || !c.held.is_empty();
+                    if st.pending_generation != st.browse.generation {
+                        st.pending.clear();
+                        st.pending_generation = st.browse.generation;
+                    }
+                    st.pending.push(batch);
+                    served = true;
+                } else if c.has_more && !c.busy {
                     c.busy = true;
                     let mut q = base.clone();
                     q.page = c.page;
@@ -631,8 +677,12 @@ impl App {
                     jobs.push((idx, c.kind, q, st.config.creds(c.kind, st.reddit.as_ref())));
                 }
             }
-            (jobs, st.browse.generation)
+            (jobs, st.browse.generation, served)
         };
+        if served && jobs.is_empty() {
+            self.flush_mixed();
+            self.set_status(self.browse_status());
+        }
         if jobs.is_empty() {
             return;
         }
@@ -666,14 +716,15 @@ impl App {
                 st.browse.items.iter().chain(st.pending.iter().flatten()).map(|i| i.id.as_str()).collect();
             let everything = st.query.as_ref().is_some_and(|q| q.everything);
             let c = &mut st.cursors[idx];
-            // browsing everything: animated pages are kept short so pictures stay the bulk
-            let keep = if everything && c.videos { MIXED_ANIMATED_MAX } else { usize::MAX };
+            // browsing everything: animated pages are kept short so pictures stay the
+            // bulk; what is over the cap waits in `held` for the next pages
+            let capped = everything && c.videos;
             c.busy = false;
             let new_items: Vec<Item> = match result {
                 Ok(page) => {
                     c.page += 1;
                     c.cursor = page.cursor;
-                    c.has_more = page.has_more && !page.items.is_empty();
+                    c.source_more = page.has_more && !page.items.is_empty();
                     c.total = page.total.or(c.total);
                     page.items
                         .into_iter()
@@ -682,15 +733,22 @@ impl App {
                             Some((w, h)) if i.width > 0 => i.width >= w && i.height >= h,
                             _ => true,
                         })
-                        .take(keep)
                         .collect()
                 }
                 Err(e) => {
-                    c.has_more = false;
+                    c.source_more = false;
                     c.error = Some(format!("{e:#}"));
                     Vec::new()
                 }
             };
+            let new_items = if capped {
+                c.held.extend(new_items);
+                let n = c.held.len().min(MIXED_ANIMATED_MAX);
+                c.held.drain(..n).collect()
+            } else {
+                new_items
+            };
+            c.has_more = c.source_more || !c.held.is_empty();
             c.count += new_items.len();
             c.empty_pages = if new_items.is_empty() { c.empty_pages + 1 } else { 0 };
             // If a page added nothing (all filtered/duplicates), the grid won't grow
@@ -740,13 +798,25 @@ impl App {
         self.load_thumbs(ListKind::Browse, new_items, generation);
     }
 
+    /// The tiles are being replaced: a Peek over one of them has nothing left to show.
+    fn end_peek(&self) {
+        self.state.borrow_mut().peek_generation += 1;
+        if self.motion_in_peek.get() || self.state.borrow().preview.is_none() {
+            self.stop_motion();
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_peek_open(false);
+        }
+    }
+
     /// Place the tiles of both lists for the grid's current width and tell the
     /// grid how tall the list on screen is. Call after tiles are added or removed.
     pub(crate) fn sync_layout(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
         let cols = ui.get_grid_cols().max(1) as usize;
         let st = self.state.borrow();
-        let (browse, other) = (st.browse.relayout(cols), st.other.relayout(cols));
+        let extra = ui.get_grid_extra();
+        let (browse, other) = (st.browse.relayout(cols, extra), st.other.relayout(cols, extra));
         let (count, top) = if st.view == 0 { browse } else { other };
         ui.set_grid_count(count);
         ui.set_grid_top(top);
@@ -757,7 +827,14 @@ impl App {
             let id = item.id.clone();
             let io = self.io.clone();
             let fut = self.spawn_io(async move {
-                let cache = io.paths.thumbs.join(format!("{}.{}", item.id, url_ext(&item.thumb_url)));
+                // named after the address too: when a source starts giving a different
+                // thumbnail for a wallpaper (an uncropped one, say), the old file isn't reused
+                let cache = io.paths.thumbs.join(format!(
+                    "{}-{:08x}.{}",
+                    item.id,
+                    url_mark(&item.thumb_url),
+                    url_ext(&item.thumb_url)
+                ));
                 // a tile shows a GIF's first frame, which sits at the start of the file
                 let start_only = url_ext(&item.thumb_url).eq_ignore_ascii_case("gif") && item.thumb_url.starts_with("http");
                 let path = {
@@ -902,6 +979,7 @@ impl App {
 
     fn show_view(self: &Rc<Self>, view: i32) {
         let Some(ui) = self.ui.upgrade() else { return };
+        self.end_peek();
         let mut guard = self.state.borrow_mut();
         let st = &mut *guard;
         if st.view == 0 && view != 0 {
@@ -1075,7 +1153,7 @@ impl App {
     async fn play_motion(self: &Rc<Self>, item: Item, generation: u64, in_peek: bool) {
         // a file already on disk (Downloads, Collections) is read from there
         let wallpapers = self.io.paths.wallpapers.clone();
-        let fut = self.spawn_io(async move {
+        let handle = self.io.rt.spawn(async move {
             let saved = wallpapers.join(format!("{}.{}", item.id, url_ext(&item.full_url)));
             let src = match item.local_path() {
                 Some(path) => path.display().to_string(),
@@ -1085,9 +1163,14 @@ impl App {
             };
             imaging::motion_frames(&src).await
         });
-        let frames = match fut.await {
-            Ok(frames) => frames,
-            Err(e) => return eprintln!("preview motion: {e:#}"),
+        // one read at a time: starting this one ends the last (ffmpeg is stopped with it)
+        if let Some(old) = self.motion_task.borrow_mut().replace(handle.abort_handle()) {
+            old.abort();
+        }
+        let frames = match handle.await {
+            Ok(Ok(frames)) => frames,
+            Ok(Err(e)) => return eprintln!("preview motion: {e:#}"),
+            Err(_) => return, // stopped: the pointer moved on or the Preview closed
         };
         let current = {
             let st = self.state.borrow();
@@ -1115,6 +1198,9 @@ impl App {
     }
 
     fn stop_motion(&self) {
+        if let Some(task) = self.motion_task.borrow_mut().take() {
+            task.abort();
+        }
         self.motion_in_peek.set(false);
         self.motion_timer.stop();
         self.motion.borrow_mut().clear();
@@ -1128,9 +1214,13 @@ impl App {
             let mut guard = self.state.borrow_mut();
             let st = &mut *guard;
             st.peek_generation += 1;
-            if self.motion_in_peek.get() {
+            // ends a Peek's playing frames and any read still under way for one
+            // (the Preview's are left alone: no Peek starts while it is open)
+            if st.preview.is_none() {
                 self.stop_motion();
             }
+            // the Preview is open over the grid: nothing to peek at
+            let on = on && st.preview.is_none();
             if !on {
                 // a later hover may already have replaced this one
                 if ui.get_peek_id() == id {
@@ -1318,7 +1408,92 @@ impl App {
 
     // ---- favorites ----
 
-    fn toggle_favorite(&self, id: &str) {
+    /// A Favorite is kept on disk: save its file to the wallpapers folder unless
+    /// it is already there (or is being saved, or is the person's own file).
+    async fn keep_favorite(self: Rc<Self>, item: Item, quiet: bool) {
+        if item.local_path().is_some()
+            || self.state.borrow().downloaded.contains(&item.id)
+            || !self.saving.borrow_mut().insert(item.id.clone())
+        {
+            return;
+        }
+        let io = self.io.clone();
+        let unsplash_key = self.state.borrow().config.key(SourceKind::Unsplash);
+        let job_item = item.clone();
+        let result = self
+            .spawn_io(async move {
+                let path = autochange::download_full(&io.http, &io.paths, &job_item).await?;
+                // Unsplash asks to be told when one of its photos is downloaded
+                if let (Some(url), Some(key)) = (&job_item.download_ping, unsplash_key)
+                    && job_item.source == "unsplash"
+                {
+                    let _ = sources::unsplash::ping_download(&io.http, &key, url).await;
+                }
+                Ok(path)
+            })
+            .await;
+        self.saving.borrow_mut().remove(&item.id);
+        match result {
+            Ok(path) => {
+                // remembered, so removing the Favorite can take the file with it
+                let _ = self.store.set_state(&kept_key(&item.id), "1");
+                self.mark_downloaded(&item, &path);
+                if !self.state.borrow().favorites.contains(&item.id) {
+                    return self.drop_favorite_file(&item.id); // un-favorited meanwhile
+                }
+                if !quiet {
+                    self.set_status(format!("Favorited and saved ✓  {}", path.display()));
+                }
+            }
+            Err(e) if quiet => eprintln!("saving favorite {}: {e:#}", item.id),
+            Err(e) => self.set_status(format!("Favorited, but its file couldn't be saved: {e:#}")),
+        }
+    }
+
+    /// A Favorite was removed: delete the file that favoriting saved. A file the
+    /// person downloaded themselves is left alone, and so is one that has been
+    /// set as wallpaper or sits in a Collection — it is still wanted there.
+    fn drop_favorite_file(&self, id: &str) {
+        let key = kept_key(id);
+        if self.store.state(&key).is_none_or(|v| v.is_empty()) {
+            return;
+        }
+        let _ = self.store.set_state(&key, "");
+        if self.store.in_use(id) {
+            return;
+        }
+        let Ok(Some(path)) = self.store.remove_download(id) else { return };
+        self.state.borrow_mut().downloaded.remove(id);
+        // only ever a file inside FreePaper's own wallpapers folder
+        if path.parent() == Some(self.io.paths.wallpapers.as_path()) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => self.set_status(format!("Removed from Favorites; its file was deleted ({})", path.display())),
+                Err(e) => eprintln!("deleting {}: {e}", path.display()),
+            }
+        }
+        if let Some(ui) = self.ui.upgrade()
+            && ui.get_preview_id() == id
+        {
+            ui.set_preview_downloaded(false);
+        }
+    }
+
+    /// Save the files of Favorites that have none yet (favorited before files
+    /// were kept, or a save that failed). One at a time, in the background.
+    fn keep_all_favorites(self: &Rc<Self>) {
+        let missing: Vec<Item> = {
+            let st = self.state.borrow();
+            self.store.favorites().unwrap_or_default().into_iter().filter(|i| !st.downloaded.contains(&i.id)).collect()
+        };
+        let app = self.clone();
+        spawn_local(async move {
+            for item in missing {
+                app.clone().keep_favorite(item, true).await;
+            }
+        });
+    }
+
+    fn toggle_favorite(self: &Rc<Self>, id: &str) {
         if self.state.borrow().view == packs_view::VIEW {
             return; // packs aren't wallpapers
         }
@@ -1351,6 +1526,11 @@ impl App {
             && ui.get_preview_id() == id
         {
             ui.set_preview_favorite(on);
+        }
+        if on {
+            spawn_local(self.clone().keep_favorite(item, false));
+        } else {
+            self.drop_favorite_file(id);
         }
     }
 
@@ -1657,6 +1837,7 @@ fn main() -> Result<()> {
     let first_launch = config.theme.is_empty();
     apply_theme(&ui, if first_launch { theme::simple_for(ui.get_system_dark()) } else { &config.theme });
     let collections_model = Rc::new(VecModel::<CollectionRow>::default());
+    ui.set_media_index(config.browse_kind.min(2) as i32);
     ui.set_columns_index(match config.columns {
         0 => 0,
         n => n.clamp(2, 6) as i32 - 1,
@@ -1689,6 +1870,8 @@ fn main() -> Result<()> {
         thumb_timer: slint::Timer::default(),
         motion: RefCell::default(),
         motion_in_peek: Default::default(),
+        motion_task: RefCell::default(),
+        saving: RefCell::default(),
         motion_timer: slint::Timer::default(),
         mix_timer: slint::Timer::default(),
         ui: ui.as_weak(),
@@ -1821,6 +2004,7 @@ fn main() -> Result<()> {
     app.refresh_source_choices();
     app.refresh_library();
     app.adopt_downloads();
+    app.keep_all_favorites();
     // Dev aid: FREEPAPER_BENCH=<words> benchmarks a search for those words ("1" = the home feed).
     if let Some(words) = std::env::var("FREEPAPER_BENCH").ok().filter(|w| w != "1") {
         ui.set_query_text(words.into());
@@ -1929,13 +2113,13 @@ mod layout_tests {
 
         // tall, wide, wide, wide in two columns: the three wide ones stack beside the tall one
         let r = [tile_ratio(&tall), tile_ratio(&wide), tile_ratio(&wide), tile_ratio(&wide)];
-        let (places, bottom) = pack_columns(r.into_iter(), 2);
+        let (places, bottom) = pack_columns(r.into_iter(), 2, 0.1);
         let cols: Vec<i32> = places.iter().map(|p| p.0).collect();
         assert_eq!(cols, [0, 1, 1, 1]);
         assert_eq!((places[3].1, places[3].2), (2, r[1] * 2.0));
         assert_eq!(bottom.0, 3);
         // nothing to place
-        assert_eq!(pack_columns(std::iter::empty(), 3), (Vec::new(), (0, 0.0)));
+        assert_eq!(pack_columns(std::iter::empty(), 3, 0.1), (Vec::new(), (0, 0.0)));
     }
 }
 

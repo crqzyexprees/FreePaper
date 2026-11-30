@@ -30,6 +30,9 @@ pub struct Config {
     /// Opt-in to NSFW results where a site supports it (18+).
     #[serde(default)]
     pub show_nsfw: bool,
+    /// The Browse kind last used: 0 Pictures, 1 Animated, 2 Everything.
+    #[serde(default)]
+    pub browse_kind: u32,
     /// Grid columns; 0 = fit to window width.
     #[serde(default)]
     pub columns: u32,

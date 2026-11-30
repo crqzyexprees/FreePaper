@@ -170,7 +170,7 @@ impl SourceKind {
             SourceKind::DesktopHut => "A very large library of animated wallpapers (Filters → Videos & GIFs). These are the site's 540p clips; the full-quality file is on its page. No key needed.",
             SourceKind::WallpaperWaifu => "Animated anime wallpapers (Filters → Videos & GIFs). These are the site's 720p previews; the full-quality file is on its page. No key needed.",
             SourceKind::Local => "Wallpapers already installed here: your system's own (such as Fedora's and KDE's) and any you installed. Works offline.",
-            SourceKind::Custom => "The websites and APIs you added yourself under “Your own sources” below.",
+            SourceKind::Custom => "The websites and APIs you added yourself under “My sources” below.",
             SourceKind::Giphy => "GIFs (Filters → Videos & GIFs). Mostly small and short; best for fun. Needs a free API key.",
             SourceKind::Tenor => "GIFs (Filters → Videos & GIFs). Mostly small and short. Needs a free Google Cloud API key.",
             SourceKind::Wallsflow => {
