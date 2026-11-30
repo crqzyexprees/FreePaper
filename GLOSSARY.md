@@ -68,6 +68,14 @@ _Avoid_: List, playlist, album, folder
 Everything a person has kept: Favorites, Downloads, History and Collections.
 _Avoid_: My wallpapers, saved, local
 
+**Setup**:
+A person's whole desktop as it was at one moment — colours, icons, cursors, panels, widgets and wallpaper — saved under a name so it can be looked at and brought back. A Setup is only ever made from the person's own working desktop, never fetched from elsewhere.
+_Avoid_: Rice, dotfiles, theme, look, profile
+
+**Previous desktop**:
+The Setup saved automatically just before another Setup is applied, so there is always a way back.
+_Avoid_: Backup, undo point
+
 **Pack**:
 A downloadable piece of desktop styling from the store — a colour scheme, Plasma style, icon set, cursor set, app (GTK) theme or Shell theme. Packs change how the desktop looks, not FreePaper itself.
 _Avoid_: Theme (that is FreePaper's own look), rice, skin

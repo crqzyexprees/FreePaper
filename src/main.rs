@@ -27,6 +27,8 @@ mod theme;
 mod library;
 mod packs;
 mod packs_view;
+mod setups;
+mod setups_view;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -56,6 +58,8 @@ const DECODE_SLOTS: usize = 3;
 const MAX_EMPTY_PAGES: u32 = 3;
 /// How long the first page to arrive waits for the other sources before showing.
 const MIX_WINDOW: Duration = Duration::from_millis(900);
+/// Browsing Everything: the longest the first tiles wait for an animated source.
+const MIX_ANIMATED_WAIT: Duration = Duration::from_millis(3500);
 /// Thumbnails applied per tick, and the tick (≈ one frame at 120 Hz).
 const THUMBS_PER_TICK: usize = 3;
 const THUMB_DRIP_INTERVAL: Duration = Duration::from_millis(8);
@@ -173,6 +177,8 @@ struct State {
     /// and the search generation they belong to.
     pending: Vec<Vec<Item>>,
     pending_generation: u64,
+    /// when the current search began
+    search_started: std::time::Instant,
     /// Fingerprints of the pictures showing in Browse: (fingerprint, item id, pixels),
     /// the search generation they belong to, and how many duplicates were dropped.
     prints: Vec<(u64, String, u64)>,
@@ -609,6 +615,7 @@ impl App {
             let mut guard = self.state.borrow_mut();
             let st = &mut *guard;
             st.browse.fill(Vec::new(), &st.favorites);
+            st.search_started = std::time::Instant::now();
             st.query = Some(query);
             st.cursors = asks.iter().map(|&(k, videos)| Cursor::new(k, videos)).collect();
             st.browse_scroll = 0.0;
@@ -767,7 +774,7 @@ impl App {
             self.flush_mixed();
         } else if !self.mix_timer.running() {
             let app = self.clone();
-            self.mix_timer.start(slint::TimerMode::SingleShot, MIX_WINDOW, move || app.flush_mixed());
+            self.mix_timer.start(slint::TimerMode::SingleShot, MIX_WINDOW, move || app.flush_when_mixed());
         }
         if self.state.borrow().view == 0 {
             self.set_status(self.browse_status());
@@ -775,6 +782,29 @@ impl App {
         self.sync_busy();
         if retry {
             self.fetch_more();
+        }
+    }
+
+    /// The mixing wait is over: show what has arrived. Browsing Everything, the
+    /// first tiles wait a little longer for an animated source — those answer
+    /// slower than the picture sources, and without this the top of the grid
+    /// would be pictures only, with every animated wallpaper far below.
+    fn flush_when_mixed(self: &Rc<Self>) {
+        let wait_more = {
+            let st = self.state.borrow();
+            let everything = st.query.as_ref().is_some_and(|q| q.everything);
+            let moving: Vec<&Cursor> = st.cursors.iter().filter(|c| c.videos).collect();
+            everything
+                && st.browse.items.is_empty()
+                && st.search_started.elapsed() < MIX_ANIMATED_WAIT
+                && moving.iter().any(|c| c.busy)
+                && moving.iter().all(|c| c.count == 0)
+        };
+        if wait_more {
+            let app = self.clone();
+            self.mix_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(250), move || app.flush_when_mixed());
+        } else {
+            self.flush_mixed();
         }
     }
 
@@ -788,6 +818,10 @@ impl App {
                 return;
             }
             let new_items = mix_evenly(lists);
+            if std::env::var_os("FREEPAPER_BENCH").is_some() {
+                let moving = new_items.iter().filter(|i| i.is_animated()).count();
+                eprintln!("tiles added: {} ({moving} animated) after {} already shown", new_items.len(), st.browse.items.len());
+            }
             st.browse.items.extend(new_items.iter().cloned());
             let tiles: Vec<Tile> = new_items.iter().map(|i| tile_for(i, st.favorites.contains(&i.id))).collect();
             (st.browse.model.clone(), new_items, tiles, st.browse.generation)
@@ -990,6 +1024,10 @@ impl App {
         if view == packs_view::VIEW {
             drop(guard);
             return self.packs_reload();
+        }
+        if view == setups_view::VIEW {
+            drop(guard);
+            return self.setups_reload();
         }
         if view == 2 {
             // pick up files put into the folder from outside; re-shows if any are new
@@ -1314,7 +1352,7 @@ impl App {
     }
 
     fn download_preview(self: &Rc<Self>) {
-        if self.state.borrow().view == packs_view::VIEW {
+        if self.state.borrow().view >= packs_view::VIEW {
             return;
         }
         let item = {
@@ -1354,6 +1392,9 @@ impl App {
     fn apply_preview(self: &Rc<Self>) {
         if self.state.borrow().view == packs_view::VIEW {
             return self.pack_install();
+        }
+        if self.state.borrow().view == setups_view::VIEW {
+            return self.setup_apply();
         }
         let (item, unsplash_key) = {
             let mut st = self.state.borrow_mut();
@@ -1494,7 +1535,7 @@ impl App {
     }
 
     fn toggle_favorite(self: &Rc<Self>, id: &str) {
-        if self.state.borrow().view == packs_view::VIEW {
+        if self.state.borrow().view >= packs_view::VIEW {
             return; // packs aren't wallpapers
         }
         let Some(item) = self.state.borrow().find_item(id) else { return };
@@ -1899,6 +1940,7 @@ fn main() -> Result<()> {
             packs: Default::default(),
             pending: Vec::new(),
             pending_generation: 0,
+            search_started: std::time::Instant::now(),
             prints: Vec::new(),
             prints_generation: 0,
             duplicates: 0,
@@ -1999,6 +2041,7 @@ fn main() -> Result<()> {
     on!(on_reddit_logout, |a| a.reddit_logout());
     library::wire(&ui, &app);
     packs_view::wire(&ui, &app);
+    setups_view::wire(&ui, &app);
     custom_view::wire(&ui, &app);
 
     app.refresh_source_choices();
