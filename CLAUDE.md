@@ -11,6 +11,7 @@ Rust + Slint (chosen over Python for responsiveness).
 - UI: Slint 1.19, `fluent` style, winit backend + **Skia** renderer (benchmarked: femtovg dropped to ~80 fps while scrolling, Skia holds ~110–120) — `ui/app.slint`
 - Async: tokio runtime for network, disk, decoding (`spawn_blocking`) and D-Bus; the UI thread awaits results via `slint::spawn_local`. **Never do I/O or image decoding on the UI thread.**
 - Browse results are mixed: pages from different sources are held up to `MIX_WINDOW` (0.9 s) and merged with `mix_evenly`, so the grid isn't one block per site
+- Duplicates in Browse: each thumbnail gets a 64-bit difference hash in the decode thread (`imaging::fingerprint`); `apply_thumb` keeps one tile per picture (`same_picture`: ≤3 differing bits, flat pictures never match), the one with more pixels, and the status line says how many were hidden. Animated items and the other lists are left alone
 - Thumbnails reach the grid via a drip queue (a few per frame) — avoids texture-upload bursts. Tile overlays use `visible: opacity > 0.01` so transparent overlays aren't drawn.
 - `reqwest` 0.13 (no `query`/`form` features — build URLs with `Url::parse_with_params`), `zbus` 5 (v6 changed runtime model), `rusqlite` (bundled), `image`, `regex`
 

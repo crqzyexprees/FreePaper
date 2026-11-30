@@ -150,6 +150,11 @@ struct State {
     /// and the search generation they belong to.
     pending: Vec<Vec<Item>>,
     pending_generation: u64,
+    /// Fingerprints of the pictures showing in Browse: (fingerprint, item id, pixels),
+    /// the search generation they belong to, and how many duplicates were dropped.
+    prints: Vec<(u64, String, u64)>,
+    prints_generation: u64,
+    duplicates: usize,
     applying: bool,
     downloading: bool,
     config: Config,
@@ -296,7 +301,8 @@ struct ReadyThumb {
     kind: ListKind,
     generation: u64,
     id: String,
-    result: Result<slint::SharedPixelBuffer<slint::Rgb8Pixel>>,
+    /// The picture and its fingerprint (for spotting the same picture from two sites).
+    result: Result<(slint::SharedPixelBuffer<slint::Rgb8Pixel>, u64)>,
 }
 
 struct App {
@@ -351,6 +357,9 @@ impl App {
             for c in st.cursors.iter().filter(|c| c.count > 0) {
                 parts.push(format!("{} {}", c.kind.name(), c.count));
             }
+        }
+        if st.duplicates > 0 && st.prints_generation == st.browse.generation {
+            parts.push(format!("{} duplicate{} hidden", st.duplicates, if st.duplicates == 1 { "" } else { "s" }));
         }
         if st.loading() {
             let names: Vec<&str> = st.cursors.iter().filter(|c| c.busy).map(|c| c.kind.name()).collect();
@@ -608,7 +617,12 @@ impl App {
                     fetch(&io.http, &item.thumb_url, cache, |_| {}).await?
                 };
                 let _decoding = io.decode_slots.acquire().await?;
-                tokio::task::spawn_blocking(move || imaging::load_scaled(&path, THUMB_MAX)).await?
+                tokio::task::spawn_blocking(move || {
+                    let buf = imaging::load_scaled(&path, THUMB_MAX)?;
+                    let print = imaging::fingerprint(&buf);
+                    Ok((buf, print))
+                })
+                .await?
             });
             let app = self.clone();
             spawn_local(async move {
@@ -640,17 +654,54 @@ impl App {
 
     fn apply_thumb(&self, ready: ReadyThumb) {
         let (model, idx) = {
-            let st = self.state.borrow();
-            let listing = st.listing(ready.kind);
-            if listing.generation != ready.generation {
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
+            if st.listing(ready.kind).generation != ready.generation {
                 return;
             }
+            // Browse mixes many sites, and they share pictures: keep one tile per
+            // picture, the one with the most pixels.
+            if let (ListKind::Browse, Ok((_, print))) = (ready.kind, &ready.result) {
+                if st.prints_generation != ready.generation {
+                    st.prints.clear();
+                    st.duplicates = 0;
+                    st.prints_generation = ready.generation;
+                }
+                let listing = &mut st.browse;
+                let Some(idx) = listing.items.iter().position(|i| i.id == ready.id) else { return };
+                let (quality, animated) = {
+                    let it = &listing.items[idx];
+                    (it.width as u64 * it.height as u64, it.is_animated())
+                };
+                if !animated {
+                    match st.prints.iter().position(|(p, _, _)| imaging::same_picture(*p, *print)) {
+                        Some(at) if st.prints[at].2 >= quality => {
+                            // the tile already showing is as good or better: drop this one
+                            listing.items.remove(idx);
+                            listing.model.remove(idx);
+                            st.duplicates += 1;
+                            return;
+                        }
+                        Some(at) => {
+                            // this one is bigger: it takes the place of the earlier tile
+                            let old_id = std::mem::replace(&mut st.prints[at], (*print, ready.id.clone(), quality)).1;
+                            if let Some(old) = listing.items.iter().position(|i| i.id == old_id) {
+                                listing.items.remove(old);
+                                listing.model.remove(old);
+                                st.duplicates += 1;
+                            }
+                        }
+                        None => st.prints.push((*print, ready.id.clone(), quality)),
+                    }
+                }
+            }
+            let listing = st.listing(ready.kind);
             let Some(idx) = listing.items.iter().position(|i| i.id == ready.id) else { return };
             (listing.model.clone(), idx)
         };
         if let Some(mut tile) = model.row_data(idx) {
             match ready.result {
-                Ok(buf) => tile.thumb = Image::from_rgb8(buf),
+                Ok((buf, _)) => tile.thumb = Image::from_rgb8(buf),
                 Err(e) => eprintln!("thumbnail {}: {e:#}", ready.id),
             }
             tile.loaded = true; // fade in (or reveal the placeholder) either way
@@ -1384,6 +1435,9 @@ fn main() -> Result<()> {
             packs: Default::default(),
             pending: Vec::new(),
             pending_generation: 0,
+            prints: Vec::new(),
+            prints_generation: 0,
+            duplicates: 0,
             applying: false,
             downloading: false,
             reddit: config.reddit_session(),
