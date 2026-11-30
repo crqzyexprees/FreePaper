@@ -341,12 +341,16 @@ component TileCard {
     // hover-to-peek: fires `peek(true)` after a short dwell, `peek(false)` on leave
     callback peek(bool);
 
+    // the grid is moving: no peek starts, and an open one closes
+    in property <bool> scrolling;
+
     property <bool> hovered: main-ta.has-hover || heart.hovered;
     property <bool> peeking;
 
+    // the pointer has to rest on the tile this long before the peek opens
     Timer {
-        interval: 450ms;
-        running: root.hovered && !root.peeking && root.tile.loaded;
+        interval: 800ms;
+        running: root.hovered && !root.peeking && root.tile.loaded && !root.scrolling;
         triggered => {
             root.peeking = true;
             root.peek(true);
@@ -354,6 +358,12 @@ component TileCard {
     }
     changed hovered => {
         if (!root.hovered && root.peeking) {
+            root.peeking = false;
+            root.peek(false);
+        }
+    }
+    changed scrolling => {
+        if (root.scrolling && root.peeking) {
             root.peeking = false;
             root.peek(false);
         }
@@ -698,6 +708,14 @@ export component AppWindow inherits Window {
     in-out property <int> local-sort-index: 0;
     // 0 = fit to width, otherwise index + 1 columns
     in-out property <int> columns-index: 0;
+
+    // true while the grid is being scrolled (and for a moment after)
+    property <bool> grid-scrolling;
+    Timer {
+        interval: 350ms;
+        running: root.grid-scrolling;
+        triggered => { root.grid-scrolling = false; }
+    }
 
     // hover peek
     in property <bool> peek-open;
@@ -1086,7 +1104,10 @@ export component AppWindow inherits Window {
                 content-width: self.visible-width;
                 content-height: self.rows * (self.tile-h + self.gap) + self.gap + 60px;
 
-                changed content-y => { root.maybe-load-more(); }
+                changed content-y => {
+                    root.grid-scrolling = true;
+                    root.maybe-load-more();
+                }
                 changed content-height => { root.maybe-load-more(); }
                 changed visible-height => { root.maybe-load-more(); }
 
@@ -1096,6 +1117,7 @@ export component AppWindow inherits Window {
                     width: grid.tile-w;
                     height: grid.tile-h;
                     tile: t;
+                    scrolling: root.grid-scrolling;
                     hearts: root.view != 5;
                     clicked => { root.open-tile(t.id); }
                     favorite-clicked => { root.toggle-favorite(t.id); }

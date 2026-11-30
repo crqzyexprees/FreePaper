@@ -17,6 +17,27 @@ use crate::model::Item;
 const CRAWL_DELAY: Duration = Duration::from_secs(1);
 static LAST_REQUEST: LazyLock<tokio::sync::Mutex<HashMap<&'static str, Instant>>> = LazyLock::new(Default::default);
 
+/// Wallpaper Cave has no small pictures (a tile is the ~1 MB file itself) and
+/// refuses clients that fetch more than roughly 12–20 of them a minute, so only
+/// a few are shown per search and they are fetched one at a time, spaced out.
+const CAVE_MAX: usize = 8;
+const CAVE_IMAGE_DELAY: Duration = Duration::from_secs(4);
+
+/// Wait for this picture's turn if its site limits how fast pictures may be fetched.
+pub async fn image_turn(url: &str) {
+    if !url.starts_with("https://wallpapercave.com/") {
+        return;
+    }
+    let wait = {
+        let mut last = LAST_REQUEST.lock().await;
+        let now = Instant::now();
+        let at = last.get("wallpapercave-images").map(|t| (*t + CAVE_IMAGE_DELAY).max(now)).unwrap_or(now);
+        last.insert("wallpapercave-images", at);
+        at - now
+    };
+    tokio::time::sleep(wait).await;
+}
+
 /// Fetch a page politely. `None` when the site has no such page.
 async fn get(http: &reqwest::Client, site: &'static str, url: &str) -> Result<Option<(String, reqwest::Url)>> {
     let wait = {
@@ -137,6 +158,7 @@ static CAVE_ITEM: LazyLock<Regex> = LazyLock::new(|| {
 pub fn cave_parse(html: &str, album: &str) -> Page {
     let items = CAVE_ITEM
         .captures_iter(html)
+        .take(CAVE_MAX)
         .map(|c| {
             let file = format!("https://wallpapercave.com{}", &c[2]);
             Item {
@@ -224,7 +246,7 @@ mod tests {
             let (a, b, c) = (wallhere(&http, &q(text)).await.unwrap(), safari(&http, &q(text)).await.unwrap(), cave(&http, &q(text)).await.unwrap());
             println!("{text}: wallhere {} safari {} cave {}", a.items.len(), b.items.len(), c.items.len());
             if text == "forest" {
-                assert!(a.items.len() > 10 && b.items.len() > 10 && c.items.len() > 10);
+                assert!(a.items.len() > 10 && b.items.len() > 10 && c.items.len() == CAVE_MAX);
             } else {
                 assert!(b.items.is_empty() && c.items.is_empty());
             }

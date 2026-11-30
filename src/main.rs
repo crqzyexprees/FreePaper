@@ -48,6 +48,7 @@ slint::include_modules!();
 const THUMB_MAX: u32 = 640;
 /// Concurrent thumbnail downloads.
 const THUMB_SLOTS: usize = 8;
+const DECODE_SLOTS: usize = 3;
 /// Stop auto-paging a source after this many pages in a row added nothing
 /// (e.g. everything filtered out by the minimum resolution).
 const MAX_EMPTY_PAGES: u32 = 3;
@@ -69,6 +70,9 @@ struct Io {
     http: reqwest::Client,
     paths: paths::Paths,
     thumb_slots: tokio::sync::Semaphore,
+    /// Limits how many thumbnails are decoded at once, so decoding a whole page
+    /// of results doesn't take every CPU core away from drawing.
+    decode_slots: tokio::sync::Semaphore,
     rt: tokio::runtime::Handle,
 }
 
@@ -600,9 +604,11 @@ impl App {
             let fut = self.spawn_io(async move {
                 let cache = io.paths.thumbs.join(format!("{}.{}", item.id, url_ext(&item.thumb_url)));
                 let path = {
+                    sources::sites::image_turn(&item.thumb_url).await;
                     let _slot = io.thumb_slots.acquire().await?;
                     fetch(&io.http, &item.thumb_url, cache, |_| {}).await?
                 };
+                let _decoding = io.decode_slots.acquire().await?;
                 tokio::task::spawn_blocking(move || imaging::load_scaled(&path, THUMB_MAX)).await?
             });
             let app = self.clone();
@@ -1283,6 +1289,7 @@ fn main() -> Result<()> {
         http: net::client()?,
         paths: paths::Paths::new()?,
         thumb_slots: tokio::sync::Semaphore::new(THUMB_SLOTS),
+        decode_slots: tokio::sync::Semaphore::new(DECODE_SLOTS),
         rt: rt.handle().clone(),
     });
     let store = store::Store::open(&io.paths.db)?;
@@ -1479,6 +1486,10 @@ fn main() -> Result<()> {
     app.refresh_source_choices();
     app.refresh_library();
     app.adopt_downloads();
+    // Dev aid: FREEPAPER_BENCH=<words> benchmarks a search for those words ("1" = the home feed).
+    if let Some(words) = std::env::var("FREEPAPER_BENCH").ok().filter(|w| w != "1") {
+        ui.set_query_text(words.into());
+    }
     app.search();
     if first_launch {
         app.offer_theme_choice();

@@ -126,7 +126,7 @@ impl SourceKind {
             SourceKind::Bing => "Bing's photo of the day for the last ~2 weeks. Ignores search text.",
             SourceKind::WallHere => "Large searchable library. Pictures are up to 1600 px wide (the original needs the site's own download page). No key needed.",
             SourceKind::WallpaperSafari => "Themed pages of wallpapers. Your search words pick the closest page. No key needed.",
-            SourceKind::WallpaperCave => "Fan-made albums: games, films, anime, teams. Search by album name, e.g. “forest” or “spider man”. No key needed.",
+            SourceKind::WallpaperCave => "Fan-made albums: games, films, anime, teams. Search by album name, e.g. “forest” or “spider man”. The site limits how fast pictures load, so only 8 are shown per search and they appear one by one. No key needed.",
             SourceKind::Local => "Wallpapers already installed here: your system's own (such as Fedora's and KDE's) and any you installed. Works offline.",
             SourceKind::Custom => "The websites and APIs you added yourself under “Your own sources” below.",
             SourceKind::Giphy => "GIFs (Filters → Videos & GIFs). Mostly small and short; best for fun. Needs a free API key.",
