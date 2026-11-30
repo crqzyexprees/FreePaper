@@ -6,6 +6,7 @@ pub mod bing;
 pub mod custom;
 pub mod fandom;
 pub mod gifs;
+pub mod live;
 pub mod local;
 pub mod pexels;
 pub mod pixabay;
@@ -42,6 +43,9 @@ pub enum SourceKind {
     Yandere,
     DeviantArt,
     MoeWalls,
+    MotionBgs,
+    DesktopHut,
+    WallpaperWaifu,
     /// Wallpapers already installed on this computer.
     Local,
     /// Addresses the person added themselves.
@@ -57,7 +61,7 @@ pub enum Auth {
 }
 
 impl SourceKind {
-    pub const ALL: [SourceKind; 20] = [
+    pub const ALL: [SourceKind; 23] = [
         SourceKind::Wallhaven,
         SourceKind::Unsplash,
         SourceKind::Pexels,
@@ -76,6 +80,9 @@ impl SourceKind {
         SourceKind::Yandere,
         SourceKind::DeviantArt,
         SourceKind::MoeWalls,
+        SourceKind::MotionBgs,
+        SourceKind::DesktopHut,
+        SourceKind::WallpaperWaifu,
         SourceKind::Local,
         SourceKind::Custom,
     ];
@@ -101,6 +108,9 @@ impl SourceKind {
             SourceKind::Yandere => "yandere",
             SourceKind::DeviantArt => "deviantart",
             SourceKind::MoeWalls => "moewalls",
+            SourceKind::MotionBgs => "motionbgs",
+            SourceKind::DesktopHut => "desktophut",
+            SourceKind::WallpaperWaifu => "wallpaperwaifu",
             SourceKind::Local => "local",
             SourceKind::Custom => "custom",
         }
@@ -131,6 +141,9 @@ impl SourceKind {
             SourceKind::Yandere => "yande.re",
             SourceKind::DeviantArt => "DeviantArt",
             SourceKind::MoeWalls => "MoeWalls",
+            SourceKind::MotionBgs => "MotionBGs",
+            SourceKind::DesktopHut => "DesktopHut",
+            SourceKind::WallpaperWaifu => "WallpaperWaifu",
             SourceKind::Local => "On this computer",
             SourceKind::Custom => "My sources",
         }
@@ -153,6 +166,9 @@ impl SourceKind {
             SourceKind::Yandere => "High-resolution anime art and scans. Search by one series or character name. Shown only when you search. No key needed.",
             SourceKind::DeviantArt => "Fan art for every fandom. Shown only when you search. Pictures are about 1200 px wide (the original is on the artist's page). No key needed.",
             SourceKind::MoeWalls => "Animated anime and game wallpapers (Filters → Videos & GIFs). These are the site's 720p previews; the full-quality file is on its page. No key needed.",
+            SourceKind::MotionBgs => "Live wallpapers in full HD and 4K: anime, games, nature (Filters → Videos & GIFs). No key needed.",
+            SourceKind::DesktopHut => "A very large library of animated wallpapers (Filters → Videos & GIFs). These are the site's 540p clips; the full-quality file is on its page. No key needed.",
+            SourceKind::WallpaperWaifu => "Animated anime wallpapers (Filters → Videos & GIFs). These are the site's 720p previews; the full-quality file is on its page. No key needed.",
             SourceKind::Local => "Wallpapers already installed here: your system's own (such as Fedora's and KDE's) and any you installed. Works offline.",
             SourceKind::Custom => "The websites and APIs you added yourself under “Your own sources” below.",
             SourceKind::Giphy => "GIFs (Filters → Videos & GIFs). Mostly small and short; best for fun. Needs a free API key.",
@@ -225,7 +241,16 @@ impl SourceKind {
 
     /// Has nothing but GIFs/videos, so it sits out picture searches.
     pub fn animated_only(self) -> bool {
-        matches!(self, SourceKind::Giphy | SourceKind::Tenor | SourceKind::Wallsflow | SourceKind::MoeWalls)
+        matches!(
+            self,
+            SourceKind::Giphy
+                | SourceKind::Tenor
+                | SourceKind::Wallsflow
+                | SourceKind::MoeWalls
+                | SourceKind::MotionBgs
+                | SourceKind::DesktopHut
+                | SourceKind::WallpaperWaifu
+        )
     }
 }
 
@@ -338,7 +363,16 @@ pub async fn search(kind: SourceKind, http: &reqwest::Client, creds: &Creds, q: 
             SourceKind::Tenor if q.videos => gifs::tenor(http, key()?, q).await,
             SourceKind::Wallsflow if q.videos => gifs::wallsflow(http, q).await,
             SourceKind::MoeWalls if q.videos => fandom::moewalls(http, q).await,
-            SourceKind::Giphy | SourceKind::Tenor | SourceKind::Wallsflow | SourceKind::MoeWalls => Ok(Page::empty()),
+            SourceKind::MotionBgs if q.videos => live::motionbgs(http, q).await,
+            SourceKind::DesktopHut if q.videos => live::desktophut(http, q).await,
+            SourceKind::WallpaperWaifu if q.videos => live::waifu(http, q).await,
+            SourceKind::Giphy
+            | SourceKind::Tenor
+            | SourceKind::Wallsflow
+            | SourceKind::MoeWalls
+            | SourceKind::MotionBgs
+            | SourceKind::DesktopHut
+            | SourceKind::WallpaperWaifu => Ok(Page::empty()),
             _ if q.videos => Ok(Page::empty()),
             SourceKind::Wallhaven => wallhaven::search(http, creds.key.as_deref(), q).await,
             SourceKind::Unsplash => unsplash::search(http, key()?, q).await,

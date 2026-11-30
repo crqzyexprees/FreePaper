@@ -19,6 +19,8 @@ Written in Rust with [Slint](https://slint.dev) (GPU-rendered via Skia). Network
   | Safebooru, Konachan, yande.re | nothing — anime and game fan art; search by a series or character name |
   | DeviantArt | nothing — fan art for any fandom, about 1200 px wide |
   | MoeWalls | nothing — animated anime and game wallpapers (720p previews) |
+  | MotionBGs | nothing — live wallpapers in full HD and 4K |
+  | DesktopHut, WallpaperWaifu | nothing — animated wallpapers (540p / 720p clips) |
   | WallHere | nothing (pictures up to 1600 px wide) |
   | WallpaperSafari | nothing (search words pick the closest themed page) |
   | Wallpaper Cave | nothing (search by album name) |
