@@ -59,6 +59,7 @@ impl App {
         ui.set_pack_risk_ok(false);
         ui.set_current_collection(-1);
         ui.set_empty_text("No packs found — try another word, or another kind.".into());
+        self.sync_layout();
         ui.set_scroll_y(0.0);
         self.sync_pack_undo();
         self.packs_more();
@@ -113,6 +114,7 @@ impl App {
             for t in tiles {
                 model.push(t);
             }
+            app.sync_layout();
             let shown = app.state.borrow().other.items.len();
             app.set_status(match total {
                 Some(t) => format!("{shown} of {t} {} packs, most downloaded first", kind.label().to_lowercase()),

@@ -41,7 +41,10 @@ struct Wallpaper {
 
 #[derive(Deserialize)]
 struct Thumbs {
+    /// 432×243, cropped to landscape
     large: String,
+    /// small, but the picture's own shape
+    original: String,
 }
 
 fn sorting_params(s: Sorting) -> (&'static str, Option<&'static str>) {
@@ -110,7 +113,8 @@ pub async fn search(http: &reqwest::Client, key: Option<&str>, q: &Query) -> Res
                 source: "wallhaven".into(),
                 page_url: w.url,
                 full_url: w.path,
-                thumb_url: w.thumbs.large,
+                // a tall picture's landscape crop would hide most of it
+                thumb_url: if w.dimension_y > w.dimension_x { w.thumbs.original } else { w.thumbs.large },
                 width: w.dimension_x,
                 height: w.dimension_y,
                 file_size: w.file_size,
@@ -139,6 +143,7 @@ mod tests {
             cursor: None,
             nsfw: false,
             videos: false,
+            everything: false,
         };
         let url = build_url(&q, None).unwrap().to_string();
         assert!(url.contains("q=neon+city"), "{url}");

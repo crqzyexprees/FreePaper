@@ -62,6 +62,73 @@ pub fn same_picture(a: u64, b: u64) -> bool {
     detailed(a) && detailed(b) && (a ^ b).count_ones() <= 3
 }
 
+/// The moving sample shown in the Preview: this many seconds…
+const MOTION_SECONDS: u32 = 5;
+/// …at this many frames a second…
+pub const MOTION_FPS: u32 = 12;
+/// …no wider than this.
+const MOTION_WIDTH: u32 = 720;
+
+/// The first seconds of a GIF or video as small frames, to play in the Preview.
+/// `src` is a file path or an http(s) address — ffmpeg reads only as much of a
+/// remote file as those seconds need, so a big video isn't downloaded to watch it.
+pub async fn motion_frames(src: &str) -> Result<Vec<SharedPixelBuffer<Rgb8Pixel>>> {
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin"]);
+    if src.starts_with("http") {
+        // a stalled connection gives up after 15 s
+        cmd.args(["-user_agent", concat!("FreePaper/", env!("CARGO_PKG_VERSION")), "-rw_timeout", "15000000"]);
+    }
+    let filters = format!("fps={MOTION_FPS},scale='min({MOTION_WIDTH},iw)':-2");
+    cmd.args(["-t", &MOTION_SECONDS.to_string(), "-i", src, "-an", "-vf", &filters])
+        .args(["-f", "image2pipe", "-c:v", "ppm", "-"])
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output())
+        .await
+        .context("the file took too long to read")?
+        .context("running ffmpeg (needed to play videos and GIFs)")?;
+    let frames = ppm_frames(&out.stdout);
+    if frames.is_empty() {
+        anyhow::bail!("no frames could be read: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(frames)
+}
+
+/// Split a stream of binary PPM pictures ("P6 <width> <height> 255" + RGB bytes).
+fn ppm_frames(mut data: &[u8]) -> Vec<SharedPixelBuffer<Rgb8Pixel>> {
+    let mut frames = Vec::new();
+    while let Some((width, height, body)) = ppm_header(data) {
+        let len = width as usize * height as usize * 3;
+        if len == 0 || body.len() < len {
+            break;
+        }
+        frames.push(SharedPixelBuffer::clone_from_slice(&body[..len], width, height));
+        data = &body[len..];
+    }
+    frames
+}
+
+/// (width, height, what follows the header) of one PPM picture.
+fn ppm_header(data: &[u8]) -> Option<(u32, u32, &[u8])> {
+    let mut at = 0;
+    let mut word = || {
+        while data.get(at)?.is_ascii_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while !data.get(at)?.is_ascii_whitespace() {
+            at += 1;
+        }
+        std::str::from_utf8(&data[start..at]).ok()
+    };
+    if word()? != "P6" {
+        return None;
+    }
+    let (width, height, max) = (word()?.parse().ok()?, word()?.parse().ok()?, word()?);
+    // one whitespace byte separates the header from the pixels
+    (max == "255").then(|| (width, height, &data[at + 1..]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +140,20 @@ mod tests {
             *p = Rgb8Pixel { r: v, g: v, b: v };
         }
         buf
+    }
+
+    #[test]
+    fn ppm_stream_is_split_into_frames() {
+        let mut stream = b"P6\n2 1\n255\n".to_vec();
+        stream.extend([1, 2, 3, 4, 5, 6]);
+        stream.extend(b"P6\n1 1\n255\n");
+        stream.extend([10, 10, 10]); // 0x0a bytes right after the header
+        stream.extend(b"P6\n2 2\n255\n\x01"); // cut short
+        let frames = ppm_frames(&stream);
+        assert_eq!(frames.len(), 2);
+        assert_eq!((frames[0].width(), frames[0].height()), (2, 1));
+        assert_eq!(frames[1].as_bytes(), [10, 10, 10]);
+        assert!(ppm_frames(b"GIF89a").is_empty());
     }
 
     #[test]

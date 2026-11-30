@@ -65,3 +65,31 @@ pub async fn download(
     }
     result
 }
+
+/// Download only the first `max` bytes of `url` to `dest` (unless it exists).
+/// Enough to show a GIF's first frame without fetching the whole animation.
+/// Asks the server for just that range and stops reading if it sends more anyway.
+pub async fn download_start(http: &reqwest::Client, url: &str, dest: &Path, max: usize) -> Result<()> {
+    if tokio::fs::try_exists(dest).await.unwrap_or(false) {
+        return Ok(());
+    }
+    let mut resp = http
+        .get(url)
+        .header(reqwest::header::RANGE, format!("bytes=0-{}", max - 1))
+        .send()
+        .await
+        .with_context(|| format!("requesting {url}"))?
+        .error_for_status()?;
+    let mut bytes = Vec::new();
+    while bytes.len() < max
+        && let Some(chunk) = resp.chunk().await?
+    {
+        bytes.extend_from_slice(&chunk);
+    }
+    bytes.truncate(max);
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("part{}-{n}", std::process::id()));
+    tokio::fs::write(&tmp, &bytes).await?;
+    tokio::fs::rename(&tmp, dest).await?;
+    Ok(())
+}

@@ -72,7 +72,7 @@ fn title_case(slug: &str) -> String {
 // ---- WallHere ----
 
 static WALLHERE_ITEM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"<a href="(/en/wallpaper/(\d+))"\s+class="current-item-photo">\s*<img[^>]*?alt="([^"]*)"[^>]*?data-src="(https://c\.wallhere\.com/[^"!]+)!s2""#)
+    Regex::new(r#"(?:data-w=(\d+) data-h=(\d+)>\s*)?<a href="(/en/wallpaper/(\d+))"\s+class="current-item-photo">\s*<img[^>]*?alt="([^"]*)"[^>]*?data-src="(https://c\.wallhere\.com/[^"!]+)!s2""#)
         .expect("regex")
 });
 
@@ -80,14 +80,19 @@ pub fn wallhere_parse(html: &str, page: u32) -> Page {
     let items = WALLHERE_ITEM
         .captures_iter(html)
         .map(|c| Item {
-            id: format!("wallhere-{}", &c[2]),
+            id: format!("wallhere-{}", &c[4]),
             source: "wallhere".into(),
-            page_url: format!("https://wallhere.com{}", &c[1]),
+            page_url: format!("https://wallhere.com{}", &c[3]),
             // "!d" is the picture the wallpaper's own page shows (up to 1600 px
             // wide); the original sits behind the site's captcha download
-            full_url: format!("{}!d", &c[4]),
-            thumb_url: format!("{}!s2", &c[4]),
-            category: c[3].split(',').take(4).collect::<Vec<_>>().join(", "),
+            full_url: format!("{}!d", &c[6]),
+            thumb_url: format!("{}!s2", &c[6]),
+            category: c[5].split(',').take(4).collect::<Vec<_>>().join(", "),
+            // the listing gives the thumbnail's size, which has the picture's shape
+            shape: match (c.get(1).and_then(|m| m.as_str().parse::<f32>().ok()), c.get(2).and_then(|m| m.as_str().parse::<f32>().ok())) {
+                (Some(w), Some(h)) if w > 0.0 => h / w,
+                _ => 0.0,
+            },
             ..Item::default()
         })
         .collect();
@@ -112,7 +117,7 @@ pub async fn wallhere(http: &reqwest::Client, q: &Query) -> Result<Page> {
 // ---- WallpaperSafari ----
 
 static SAFARI_ITEM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"<a href="(/w/[^"]+)"[^>]*?data-img="https://mcdn\.wallpapersafari\.com/medium/([^"]+)"[^>]*?data-id="([^"]+)""#)
+    Regex::new(r#"<a href="(/w/[^"]+)"(?: class="imgshadow(?: bg-(\w+))?")?[^>]*?data-img="https://mcdn\.wallpapersafari\.com/medium/([^"]+)"[^>]*?data-id="([^"]+)""#)
         .expect("regex")
 });
 
@@ -120,15 +125,17 @@ pub fn safari_parse(html: &str, title: &str) -> Page {
     let mut seen = HashSet::new();
     let items = SAFARI_ITEM
         .captures_iter(html)
-        .filter(|c| seen.insert(c[3].to_string()))
+        .filter(|c| seen.insert(c[4].to_string()))
         .map(|c| Item {
-            id: format!("wallpapersafari-{}", &c[3]),
+            id: format!("wallpapersafari-{}", &c[4]),
             source: "wallpapersafari".into(),
             page_url: format!("https://wallpapersafari.com{}", &c[1]),
-            full_url: format!("https://cdn.wallpapersafari.com/{}", &c[2]),
-            thumb_url: format!("https://mcdn.wallpapersafari.com/medium/{}", &c[2]),
-            preview_url: format!("https://mcdn.wallpapersafari.com/medium/{}", &c[2]),
+            full_url: format!("https://cdn.wallpapersafari.com/{}", &c[3]),
+            thumb_url: format!("https://mcdn.wallpapersafari.com/medium/{}", &c[3]),
+            preview_url: format!("https://mcdn.wallpapersafari.com/medium/{}", &c[3]),
             category: title.into(),
+            // the page only says which way up the picture is
+            shape: if c.get(2).is_some_and(|m| m.as_str() == "portrait") { 16.0 / 9.0 } else { 0.0 },
             ..Item::default()
         })
         .collect();
@@ -215,6 +222,7 @@ mod tests {
         assert_eq!(it.id, "wallhere-1520111");
         assert_eq!(it.full_url, "https://c.wallhere.com/images/d0/d0/3c92-1520111.jpg!d");
         assert_eq!(it.category, "forest, field, trees, nature");
+        assert!((it.shape - 340.0 / 510.0).abs() < 0.001);
         assert_eq!(crate::model::url_ext(&it.full_url), "jpg");
         assert!(page.has_more && !wallhere_parse(html, 2).has_more);
     }
@@ -227,6 +235,9 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].full_url, "https://cdn.wallpapersafari.com/25/23/04FkQ1.jpg");
         assert_eq!(page.items[0].page_url, "https://wallpapersafari.com/w/04FkQ1");
+        assert_eq!(page.items[0].shape, 0.0);
+        let tall = safari_parse(r#"<a href="/w/a1" class="imgshadow bg-portrait" data-img="https://mcdn.wallpapersafari.com/medium/1/2/a1.jpg" data-id="a1">"#, "x");
+        assert!(tall.items[0].shape > 1.7);
 
         let html = r#"<div class="wallpaper" id="wp422315">
             <a href="/w/wp422315"><img src="/wp/tNh9fpm.jpg" width="2880" height="1800" alt="Forest Wallpaper" class="wimg" /></a>"#;

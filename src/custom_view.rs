@@ -25,6 +25,8 @@ fn count_label(stills: usize, animated: usize) -> String {
 impl App {
     pub(crate) fn sync_custom_rows(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
+        // kept by name, so a newly added one lands in its place
+        self.state.borrow_mut().config.custom_sources.sort_by_key(|s| s.name.to_lowercase());
         let rows: Vec<CustomRow> = self
             .state
             .borrow()
@@ -42,8 +44,8 @@ impl App {
 
     /// The sources list changed: save it and bring every view of it up to date.
     fn custom_changed(&self) {
-        self.save_config();
         self.sync_custom_rows();
+        self.save_config();
         self.refresh_source_choices();
         let row = self.state.borrow().settings_rows.iter().position(|&k| k == SourceKind::Custom);
         if let Some(i) = row {

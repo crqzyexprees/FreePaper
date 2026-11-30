@@ -69,7 +69,7 @@ pub async fn search(http: &reqwest::Client, key: &str, q: &Query) -> Result<Page
                 source: "pexels".into(),
                 page_url: p.url,
                 full_url,
-                thumb_url: format!("{}?auto=compress&cs=tinysrgb&fit=crop&w=480&h=270", p.src.original),
+                thumb_url: format!("{}?auto=compress&cs=tinysrgb&fit=crop&{}", p.src.original, super::thumb_box(w, h)),
                 preview_url: format!("{}?auto=compress&cs=tinysrgb&w=1600", p.src.original),
                 width: w,
                 height: h,

@@ -46,6 +46,8 @@ slint::include_modules!();
 
 /// Thumbnails are decoded no larger than this (most sources serve ~432–640px thumbs).
 const THUMB_MAX: u32 = 640;
+/// How much of a GIF is fetched to show its first frame in a tile.
+const GIF_START: usize = 384 * 1024;
 /// Concurrent thumbnail downloads.
 const THUMB_SLOTS: usize = 8;
 const DECODE_SLOTS: usize = 3;
@@ -95,6 +97,21 @@ impl Listing {
         Listing { model: Rc::new(VecModel::default()), items: Vec::new(), generation: 0 }
     }
 
+    /// Work out where every tile sits for a grid `cols` wide and move the ones
+    /// that are somewhere else. Returns the tallest column's (tiles, ratios summed).
+    fn relayout(&self, cols: usize) -> (i32, f32) {
+        let (places, bottom) = pack_columns(self.items.iter().map(tile_ratio), cols);
+        for (row, (col, above, top)) in places.into_iter().enumerate() {
+            let Some(mut tile) = self.model.row_data(row) else { break };
+            let ratio = tile_ratio(&self.items[row]);
+            if tile.col != col || tile.above != above || tile.top != top || tile.ratio != ratio {
+                (tile.col, tile.above, tile.top, tile.ratio) = (col, above, top, ratio);
+                self.model.set_row_data(row, tile);
+            }
+        }
+        bottom
+    }
+
     /// Replace the contents. Returns the new generation.
     fn fill(&mut self, items: Vec<Item>, favorites: &HashSet<String>) -> u64 {
         self.generation += 1;
@@ -108,6 +125,8 @@ impl Listing {
 /// Paging state for one source within the current search.
 struct Cursor {
     kind: SourceKind,
+    /// asks the source for its videos and GIFs rather than its pictures
+    videos: bool,
     page: u32,
     cursor: Option<String>,
     has_more: bool,
@@ -119,8 +138,8 @@ struct Cursor {
 }
 
 impl Cursor {
-    fn new(kind: SourceKind) -> Self {
-        Cursor { kind, page: 1, cursor: None, has_more: true, busy: false, count: 0, total: None, empty_pages: 0, error: None }
+    fn new(kind: SourceKind, videos: bool) -> Self {
+        Cursor { kind, videos, page: 1, cursor: None, has_more: true, busy: false, count: 0, total: None, empty_pages: 0, error: None }
     }
 }
 
@@ -175,6 +194,13 @@ impl State {
         }
     }
 
+    fn listing_mut(&mut self, kind: ListKind) -> &mut Listing {
+        match kind {
+            ListKind::Browse => &mut self.browse,
+            ListKind::Other => &mut self.other,
+        }
+    }
+
     fn current(&self) -> &Listing {
         self.listing(if self.view == 0 { ListKind::Browse } else { ListKind::Other })
     }
@@ -201,7 +227,64 @@ fn tile_for(item: &Item, favorite: bool) -> Tile {
         loaded: false,
         label: item.label().into(),
         favorite,
+        motion: match url_ext(&item.full_url).to_ascii_lowercase().as_str() {
+            _ if !item.is_animated() => "",
+            "gif" => "GIF",
+            _ => "VIDEO",
+        }
+        .into(),
+        // placed by `Listing::relayout`
+        ratio: tile_ratio(item),
+        col: 0,
+        above: 0,
+        top: 0.0,
     }
+}
+
+/// The shape a wallpaper's tile takes: photo height ÷ width. Unknown → 16:9.
+/// Extreme shapes are reined in so one panorama or screenshot can't wreck a column.
+fn tile_ratio(item: &Item) -> f32 {
+    let ratio = if item.width > 0 && item.height > 0 {
+        item.height as f32 / item.width as f32
+    } else if item.shape > 0.0 {
+        item.shape
+    } else {
+        9.0 / 16.0
+    };
+    ratio.clamp(0.42, 2.0)
+}
+
+/// Height ÷ width of a picture that size for the Peek, or `fallback` if unknown.
+fn shape_of(width: u32, height: u32, fallback: f32) -> f32 {
+    if width == 0 || height == 0 { fallback } else { (height as f32 / width as f32).clamp(0.3, 2.2) }
+}
+
+/// A mat plus the gap, in photo widths (roughly): what a tile adds besides its photo.
+const TILE_EXTRA: f32 = 0.1;
+
+/// Where a tile sits: (column, tiles above it, their ratios summed).
+type Place = (i32, i32, f32);
+
+/// Put tiles into `cols` columns, each new tile under the shortest column.
+/// Returns (column, tiles above, their ratios summed) per tile, and the same
+/// two numbers for the tallest column's bottom.
+fn pack_columns(ratios: impl Iterator<Item = f32>, cols: usize) -> (Vec<Place>, (i32, f32)) {
+    let cols = cols.max(1);
+    let mut columns = vec![(0i32, 0f32); cols];
+    let height = |c: &(i32, f32)| c.1 + c.0 as f32 * TILE_EXTRA;
+    let mut places = Vec::new();
+    for ratio in ratios {
+        let mut at = 0;
+        for i in 1..cols {
+            if height(&columns[i]) < height(&columns[at]) - 0.001 {
+                at = i;
+            }
+        }
+        places.push((at as i32, columns[at].0, columns[at].1));
+        columns[at] = (columns[at].0 + 1, columns[at].1 + ratio);
+    }
+    let bottom = columns.iter().copied().fold((0, 0.0), |a, c| if height(&c) > height(&a) { c } else { a });
+    (places, bottom)
 }
 
 fn source_row(kind: SourceKind, cfg: &Config) -> SourceRow {
@@ -281,6 +364,35 @@ async fn fetch(http: &reqwest::Client, url: &str, cache: std::path::PathBuf, pro
     Ok(cache)
 }
 
+/// At most this many videos and GIFs per page from each source while browsing
+/// everything, so pictures stay about two thirds of the grid.
+const MIXED_ANIMATED_MAX: usize = 10;
+
+/// What to ask each source for in a Browse kind (0 pictures, 1 videos & GIFs,
+/// 2 everything): (source, ask for its videos and GIFs). Browsing everything asks
+/// a source that has both kinds twice; the person's own sources answer once with all.
+fn source_asks(kinds: &[SourceKind], mode: i32) -> Vec<(SourceKind, bool)> {
+    let mut asks = Vec::new();
+    for &k in kinds {
+        let (stills, moving) = (!k.animated_only(), k.has_videos());
+        match mode {
+            0 if stills => asks.push((k, false)),
+            1 if moving => asks.push((k, true)),
+            2 if k == SourceKind::Custom => asks.push((k, false)),
+            2 => {
+                if stills {
+                    asks.push((k, false));
+                }
+                if moving {
+                    asks.push((k, true));
+                }
+            }
+            _ => {}
+        }
+    }
+    asks
+}
+
 /// Merge several lists so each one is spread evenly through the result: a short
 /// list is sprinkled across a long one, and every list keeps its own order.
 fn mix_evenly<T>(lists: Vec<Vec<T>>) -> Vec<T> {
@@ -308,6 +420,11 @@ struct ReadyThumb {
 struct App {
     thumb_queue: RefCell<std::collections::VecDeque<ReadyThumb>>,
     thumb_timer: slint::Timer,
+    /// Plays a GIF or video in the Preview: its frames, and the timer stepping through them.
+    motion: RefCell<Vec<Image>>,
+    /// the frames are playing in the hover Peek rather than the Preview
+    motion_in_peek: std::cell::Cell<bool>,
+    motion_timer: slint::Timer,
     /// Holds arriving pages briefly so sources can be mixed together.
     mix_timer: slint::Timer,
     ui: slint::Weak<AppWindow>,
@@ -354,15 +471,22 @@ impl App {
             }
         }
         if st.cursors.len() > 1 {
+            // a source asked for pictures and for videos counts once
+            let mut counts: Vec<(SourceKind, usize)> = Vec::new();
             for c in st.cursors.iter().filter(|c| c.count > 0) {
-                parts.push(format!("{} {}", c.kind.name(), c.count));
+                match counts.iter_mut().find(|(k, _)| *k == c.kind) {
+                    Some((_, n)) => *n += c.count,
+                    None => counts.push((c.kind, c.count)),
+                }
             }
+            parts.extend(counts.into_iter().map(|(k, n)| format!("{} {n}", k.name())));
         }
         if st.duplicates > 0 && st.prints_generation == st.browse.generation {
             parts.push(format!("{} duplicate{} hidden", st.duplicates, if st.duplicates == 1 { "" } else { "s" }));
         }
         if st.loading() {
-            let names: Vec<&str> = st.cursors.iter().filter(|c| c.busy).map(|c| c.kind.name()).collect();
+            let mut names: Vec<&str> = st.cursors.iter().filter(|c| c.busy).map(|c| c.kind.name()).collect();
+            names.dedup();
             parts.push(format!("loading {}…", names.join(", ")));
         }
         for c in &st.cursors {
@@ -381,7 +505,7 @@ impl App {
         let current = st.source_choices.get(ui.get_source_index() as usize).copied().flatten();
         let mut choices = vec![None];
         let mut labels: Vec<SharedString> = vec!["All selected sources".into()];
-        for kind in SourceKind::ALL {
+        for kind in SourceKind::listed() {
             if st.config.is_enabled(kind) {
                 choices.push(Some(kind));
                 labels.push(if st.config.is_ready(kind) {
@@ -423,8 +547,11 @@ impl App {
                     .collect(),
             }
         };
-        let videos = ui.get_media_index() == 1;
-        let kinds: Vec<SourceKind> = kinds.into_iter().filter(|k| if videos { k.has_videos() } else { !k.animated_only() }).collect();
+        // 0 pictures, 1 videos & GIFs, 2 everything
+        let mode = ui.get_media_index();
+        let (videos, everything) = (mode == 1, mode == 2);
+        let asks = source_asks(&kinds, mode);
+        let kinds: Vec<SourceKind> = kinds.into_iter().filter(|k| asks.iter().any(|(a, _)| a == k)).collect();
         ui.set_show_categories(match choice {
             Some(k) => k.has_categories(),
             None => kinds.contains(&SourceKind::Wallhaven),
@@ -443,19 +570,21 @@ impl App {
             cursor: None,
             nsfw: self.state.borrow().config.show_nsfw,
             videos,
+            everything,
         };
         let was_other_view = {
             let mut guard = self.state.borrow_mut();
             let st = &mut *guard;
             st.browse.fill(Vec::new(), &st.favorites);
             st.query = Some(query);
-            st.cursors = kinds.iter().map(|&k| Cursor::new(k)).collect();
+            st.cursors = asks.iter().map(|&(k, videos)| Cursor::new(k, videos)).collect();
             st.browse_scroll = 0.0;
             st.view != 0
         };
         if was_other_view {
             self.show_view(0);
         }
+        self.sync_layout();
         ui.set_scroll_y(0.0);
         ui.set_empty_text(if kinds.is_empty() && videos {
             "No video or GIF source is ready — switch on Wallsflow, or add a free API key for Pexels, Pixabay, Giphy or Tenor under ⚙ Settings → Advanced.".into()
@@ -498,6 +627,7 @@ impl App {
                     let mut q = base.clone();
                     q.page = c.page;
                     q.cursor = c.cursor.clone();
+                    q.videos = c.videos;
                     jobs.push((idx, c.kind, q, st.config.creds(c.kind, st.reddit.as_ref())));
                 }
             }
@@ -534,7 +664,10 @@ impl App {
             let min = st.query.as_ref().and_then(|q| q.min_resolution.as_deref()).and_then(parse_resolution);
             let seen: HashSet<&str> =
                 st.browse.items.iter().chain(st.pending.iter().flatten()).map(|i| i.id.as_str()).collect();
+            let everything = st.query.as_ref().is_some_and(|q| q.everything);
             let c = &mut st.cursors[idx];
+            // browsing everything: animated pages are kept short so pictures stay the bulk
+            let keep = if everything && c.videos { MIXED_ANIMATED_MAX } else { usize::MAX };
             c.busy = false;
             let new_items: Vec<Item> = match result {
                 Ok(page) => {
@@ -549,6 +682,7 @@ impl App {
                             Some((w, h)) if i.width > 0 => i.width >= w && i.height >= h,
                             _ => true,
                         })
+                        .take(keep)
                         .collect()
                 }
                 Err(e) => {
@@ -602,7 +736,20 @@ impl App {
         };
         // one notification for the whole batch instead of one per tile
         model.extend(tiles);
+        self.sync_layout();
         self.load_thumbs(ListKind::Browse, new_items, generation);
+    }
+
+    /// Place the tiles of both lists for the grid's current width and tell the
+    /// grid how tall the list on screen is. Call after tiles are added or removed.
+    pub(crate) fn sync_layout(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let cols = ui.get_grid_cols().max(1) as usize;
+        let st = self.state.borrow();
+        let (browse, other) = (st.browse.relayout(cols), st.other.relayout(cols));
+        let (count, top) = if st.view == 0 { browse } else { other };
+        ui.set_grid_count(count);
+        ui.set_grid_top(top);
     }
 
     fn load_thumbs(self: &Rc<Self>, kind: ListKind, items: Vec<Item>, generation: u64) {
@@ -611,18 +758,39 @@ impl App {
             let io = self.io.clone();
             let fut = self.spawn_io(async move {
                 let cache = io.paths.thumbs.join(format!("{}.{}", item.id, url_ext(&item.thumb_url)));
+                // a tile shows a GIF's first frame, which sits at the start of the file
+                let start_only = url_ext(&item.thumb_url).eq_ignore_ascii_case("gif") && item.thumb_url.starts_with("http");
                 let path = {
                     sources::sites::image_turn(&item.thumb_url).await;
                     let _slot = io.thumb_slots.acquire().await?;
-                    fetch(&io.http, &item.thumb_url, cache, |_| {}).await?
+                    if start_only {
+                        let start = cache.with_extension("start.gif");
+                        net::download_start(&io.http, &item.thumb_url, &start, GIF_START).await?;
+                        start
+                    } else {
+                        fetch(&io.http, &item.thumb_url, cache.clone(), |_| {}).await?
+                    }
                 };
-                let _decoding = io.decode_slots.acquire().await?;
-                tokio::task::spawn_blocking(move || {
-                    let buf = imaging::load_scaled(&path, THUMB_MAX)?;
-                    let print = imaging::fingerprint(&buf);
-                    Ok((buf, print))
-                })
-                .await?
+                let decode = |path: std::path::PathBuf| async {
+                    let _decoding = io.decode_slots.acquire().await?;
+                    tokio::task::spawn_blocking(move || {
+                        let buf = imaging::load_scaled(&path, THUMB_MAX)?;
+                        let print = imaging::fingerprint(&buf);
+                        Ok((buf, print))
+                    })
+                    .await?
+                };
+                match decode(path).await {
+                    // a first frame bigger than the part fetched: get the whole GIF after all
+                    Err(_) if start_only => {
+                        let whole = {
+                            let _slot = io.thumb_slots.acquire().await?;
+                            fetch(&io.http, &item.thumb_url, cache, |_| {}).await?
+                        };
+                        decode(whole).await
+                    }
+                    result => result,
+                }
             });
             let app = self.clone();
             spawn_local(async move {
@@ -653,11 +821,21 @@ impl App {
     }
 
     fn apply_thumb(&self, ready: ReadyThumb) {
+        let moved = self.place_thumb(ready);
+        if moved {
+            self.sync_layout();
+        }
+    }
+
+    /// Put a decoded thumbnail on its tile. True when tiles have to be placed
+    /// again: one was removed as a duplicate, or this one's shape was learned.
+    fn place_thumb(&self, ready: ReadyThumb) -> bool {
+        let mut moved = false;
         let (model, idx) = {
             let mut guard = self.state.borrow_mut();
             let st = &mut *guard;
             if st.listing(ready.kind).generation != ready.generation {
-                return;
+                return false;
             }
             // Browse mixes many sites, and they share pictures: keep one tile per
             // picture, the one with the most pixels.
@@ -668,7 +846,7 @@ impl App {
                     st.prints_generation = ready.generation;
                 }
                 let listing = &mut st.browse;
-                let Some(idx) = listing.items.iter().position(|i| i.id == ready.id) else { return };
+                let Some(idx) = listing.items.iter().position(|i| i.id == ready.id) else { return false };
                 let (quality, animated) = {
                     let it = &listing.items[idx];
                     (it.width as u64 * it.height as u64, it.is_animated())
@@ -680,7 +858,7 @@ impl App {
                             listing.items.remove(idx);
                             listing.model.remove(idx);
                             st.duplicates += 1;
-                            return;
+                            return true;
                         }
                         Some(at) => {
                             // this one is bigger: it takes the place of the earlier tile
@@ -689,14 +867,24 @@ impl App {
                                 listing.items.remove(old);
                                 listing.model.remove(old);
                                 st.duplicates += 1;
+                                moved = true;
                             }
                         }
                         None => st.prints.push((*print, ready.id.clone(), quality)),
                     }
                 }
             }
-            let listing = st.listing(ready.kind);
-            let Some(idx) = listing.items.iter().position(|i| i.id == ready.id) else { return };
+            let listing = st.listing_mut(ready.kind);
+            let Some(idx) = listing.items.iter().position(|i| i.id == ready.id) else { return moved };
+            // a site that gave no size: the thumbnail shows the picture's shape
+            let it = &mut listing.items[idx];
+            if (it.width == 0 || it.height == 0) && it.shape == 0.0
+                && let Ok((buf, _)) = &ready.result
+                && buf.width() > 0
+            {
+                it.shape = buf.height() as f32 / buf.width() as f32;
+                moved |= (tile_ratio(it) - 9.0 / 16.0).abs() > 0.02;
+            }
             (listing.model.clone(), idx)
         };
         if let Some(mut tile) = model.row_data(idx) {
@@ -707,6 +895,7 @@ impl App {
             tile.loaded = true; // fade in (or reveal the placeholder) either way
             model.set_row_data(idx, tile);
         }
+        moved
     }
 
     // ---- tabs ----
@@ -732,8 +921,10 @@ impl App {
         if view == 0 {
             ui.set_tiles(ModelRc::from(st.browse.model.clone()));
             ui.set_empty_text("No wallpapers found — try a different search, source, or resolution.".into());
-            ui.set_scroll_y(st.browse_scroll);
+            let scroll = st.browse_scroll;
             drop(guard);
+            self.sync_layout();
+            ui.set_scroll_y(scroll);
             self.set_status(self.browse_status());
             self.sync_busy();
             return;
@@ -774,8 +965,9 @@ impl App {
         let generation = st.other.fill(items.clone(), &st.favorites);
         ui.set_tiles(ModelRc::from(st.other.model.clone()));
         ui.set_empty_text(empty.into());
-        ui.set_scroll_y(0.0);
         drop(guard);
+        self.sync_layout();
+        ui.set_scroll_y(0.0);
 
         self.set_status(if count == 0 {
             String::new()
@@ -805,6 +997,7 @@ impl App {
             (item, placeholder, st.preview_generation, st.favorites.contains(id), st.downloaded.contains(id))
         };
 
+        self.stop_motion();
         // Show the thumbnail immediately; the full image cross-fades in when ready.
         ui.set_preview_thumb(placeholder);
         ui.set_preview_image(Image::default());
@@ -824,10 +1017,12 @@ impl App {
 
         let io = self.io.clone();
         let weak = self.ui.clone();
+        let animated = item.is_animated();
         let fut = self.spawn_io(async move {
             let item = sources::custom::with_full(&io.http, &item).await;
-            // Videos and GIFs can't be drawn here, nor can JPEG XL / AVIF files
-            // (installed system wallpapers); show their still picture instead.
+            // A video or GIF shows its still picture first and starts moving once
+            // its frames are read. JPEG XL / AVIF files (installed system
+            // wallpapers) can't be drawn here at all: their still stands in.
             let undrawable = matches!(url_ext(&item.full_url), "jxl" | "avif");
             let (url, name) = if item.is_animated() || undrawable {
                 (item.peek_url().to_string(), format!("{}-peek.{}", item.id, url_ext(item.peek_url())))
@@ -848,7 +1043,8 @@ impl App {
                 }
             })
             .await?;
-            tokio::task::spawn_blocking(move || imaging::load_scaled(&path, max_px)).await?
+            let still = tokio::task::spawn_blocking(move || imaging::load_scaled(&path, max_px)).await?;
+            Ok((still?, item))
         });
         let app = self.clone();
         spawn_local(async move {
@@ -857,12 +1053,71 @@ impl App {
                 return; // closed or replaced
             }
             let Some(ui) = app.ui.upgrade() else { return };
-            match result {
-                Ok(buf) => ui.set_preview_image(Image::from_rgb8(buf)),
-                Err(e) => app.set_status(format!("Couldn't load full image: {e:#}")),
-            }
+            let item = match result {
+                Ok((buf, item)) => {
+                    ui.set_preview_image(Image::from_rgb8(buf));
+                    Some(item)
+                }
+                Err(e) => {
+                    app.set_status(format!("Couldn't load full image: {e:#}"));
+                    None
+                }
+            };
             ui.set_preview_loading(false);
+            if let Some(item) = item.filter(|_| animated) {
+                app.play_motion(item, generation, false).await;
+            }
         });
+    }
+
+    /// Play the first seconds of a GIF or video on a loop, in the open Preview or
+    /// (`in_peek`) the hover Peek. `generation` is that view's counter when asked.
+    async fn play_motion(self: &Rc<Self>, item: Item, generation: u64, in_peek: bool) {
+        // a file already on disk (Downloads, Collections) is read from there
+        let wallpapers = self.io.paths.wallpapers.clone();
+        let fut = self.spawn_io(async move {
+            let saved = wallpapers.join(format!("{}.{}", item.id, url_ext(&item.full_url)));
+            let src = match item.local_path() {
+                Some(path) => path.display().to_string(),
+                None if saved.exists() => saved.display().to_string(),
+                // "#.mp4" only tells us the file type
+                None => item.full_url.split('#').next().unwrap_or_default().to_string(),
+            };
+            imaging::motion_frames(&src).await
+        });
+        let frames = match fut.await {
+            Ok(frames) => frames,
+            Err(e) => return eprintln!("preview motion: {e:#}"),
+        };
+        let current = {
+            let st = self.state.borrow();
+            if in_peek { st.peek_generation } else { st.preview_generation }
+        };
+        if current != generation || frames.len() < 2 {
+            return; // closed or replaced meanwhile, or nothing moves
+        }
+        self.motion_in_peek.set(in_peek);
+        // a GIF or video plays in its own shape, whatever size the site listed
+        if let (true, Some(ui), Some(first)) = (in_peek, self.ui.upgrade(), frames.first()) {
+            ui.set_peek_ratio(shape_of(first.width(), first.height(), ui.get_peek_ratio()));
+        }
+        *self.motion.borrow_mut() = frames.into_iter().map(Image::from_rgb8).collect();
+        let app = self.clone();
+        let mut at = 0;
+        let step = Duration::from_millis(1000 / imaging::MOTION_FPS as u64);
+        self.motion_timer.start(slint::TimerMode::Repeated, step, move || {
+            let frames = app.motion.borrow();
+            if let (Some(ui), Some(frame)) = (app.ui.upgrade(), frames.get(at)) {
+                if in_peek { ui.set_peek_image(frame.clone()) } else { ui.set_preview_image(frame.clone()) }
+            }
+            at = (at + 1) % frames.len().max(1);
+        });
+    }
+
+    fn stop_motion(&self) {
+        self.motion_in_peek.set(false);
+        self.motion_timer.stop();
+        self.motion.borrow_mut().clear();
     }
 
     /// Hover peek: a bigger view of a tile. Shows the stretched thumbnail at once
@@ -873,6 +1128,9 @@ impl App {
             let mut guard = self.state.borrow_mut();
             let st = &mut *guard;
             st.peek_generation += 1;
+            if self.motion_in_peek.get() {
+                self.stop_motion();
+            }
             if !on {
                 // a later hover may already have replaced this one
                 if ui.get_peek_id() == id {
@@ -883,6 +1141,7 @@ impl App {
             let listing = st.current();
             let Some(idx) = listing.items.iter().position(|i| i.id == id) else { return };
             let thumb = listing.model.row_data(idx).map(|t| t.thumb).unwrap_or_default();
+            ui.set_peek_ratio(tile_ratio(&listing.items[idx]));
             (listing.items[idx].clone(), thumb, st.peek_generation)
         };
         ui.set_peek_id(id.into());
@@ -894,6 +1153,7 @@ impl App {
         ui.set_peek_open(true);
 
         let io = self.io.clone();
+        let (moving, item_for_motion) = (item.is_animated(), item.clone());
         let fut = self.spawn_io(async move {
             // Reuse the full image if the preview already fetched it.
             let full = io.paths.previews.join(format!("{}.{}", item.id, url_ext(&item.full_url)));
@@ -914,15 +1174,22 @@ impl App {
             let Some(ui) = app.ui.upgrade() else { return };
             match result {
                 Ok(buf) => {
+                    // the file itself says its shape best
+                    ui.set_peek_ratio(shape_of(buf.width(), buf.height(), ui.get_peek_ratio()));
                     ui.set_peek_image(Image::from_rgb8(buf));
                     ui.set_peek_loaded(true);
                 }
                 Err(e) => eprintln!("peek {}: {e:#}", ui.get_peek_id()),
             }
+            // still hovering over a GIF or video: let it move
+            if moving {
+                app.play_motion(item_for_motion, generation, true).await;
+            }
         });
     }
 
     fn close_preview(self: &Rc<Self>) {
+        self.stop_motion();
         let generation = {
             let mut st = self.state.borrow_mut();
             st.preview_generation += 1;
@@ -1094,7 +1361,7 @@ impl App {
         let rows: Vec<SourceRow> = {
             let mut st = self.state.borrow_mut();
             st.config_before = st.config.clone();
-            st.settings_rows = SourceKind::ALL.into_iter().filter(|&k| k != SourceKind::Reddit).collect();
+            st.settings_rows = SourceKind::listed().into_iter().filter(|&k| k != SourceKind::Reddit).collect();
             st.settings_rows.iter().map(|&k| source_row(k, &st.config)).collect()
         };
         self.settings_model.set_vec(rows);
@@ -1420,6 +1687,9 @@ fn main() -> Result<()> {
     let app = Rc::new(App {
         thumb_queue: RefCell::default(),
         thumb_timer: slint::Timer::default(),
+        motion: RefCell::default(),
+        motion_in_peek: Default::default(),
+        motion_timer: slint::Timer::default(),
         mix_timer: slint::Timer::default(),
         ui: ui.as_weak(),
         io,
@@ -1467,6 +1737,7 @@ fn main() -> Result<()> {
     }
     on!(on_search, |a| a.search());
     on!(on_load_more, |a| a.load_more());
+    on!(on_grid_cols_changed, |a| a.sync_layout());
     on!(on_switch_view, |a, v| a.show_view(v));
     on!(on_local_sort_changed, |a| {
         let view = a.state.borrow().view;
@@ -1554,6 +1825,10 @@ fn main() -> Result<()> {
     if let Some(words) = std::env::var("FREEPAPER_BENCH").ok().filter(|w| w != "1") {
         ui.set_query_text(words.into());
     }
+    // Dev aid: FREEPAPER_KIND=1|2 starts Browse on videos & GIFs / everything.
+    if let Some(kind) = std::env::var("FREEPAPER_KIND").ok().and_then(|k| k.parse::<i32>().ok()) {
+        ui.set_media_index(kind.clamp(0, 2));
+    }
     app.search();
     if first_launch {
         app.offer_theme_choice();
@@ -1616,6 +1891,52 @@ fn main() -> Result<()> {
     slint::run_event_loop_until_quit()?;
     rt.shutdown_background();
     Ok(())
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn browse_kinds_and_source_order() {
+        use SourceKind::*;
+        let kinds = [Wallhaven, Pexels, MotionBgs, Custom];
+        assert_eq!(source_asks(&kinds, 0), [(Wallhaven, false), (Pexels, false), (Custom, false)]);
+        assert_eq!(source_asks(&kinds, 1), [(Pexels, true), (MotionBgs, true), (Custom, true)]);
+        assert_eq!(
+            source_asks(&kinds, 2),
+            [(Wallhaven, false), (Pexels, false), (Pexels, true), (MotionBgs, true), (Custom, false)]
+        );
+
+        let listed = SourceKind::listed();
+        assert_eq!(listed.len(), SourceKind::ALL.len());
+        assert_eq!(&listed[listed.len() - 2..], [Local, Custom]);
+        let names: Vec<String> = listed[..listed.len() - 2].iter().map(|k| k.name().to_lowercase()).collect();
+        assert!(names.is_sorted());
+    }
+
+    #[test]
+    fn tiles_keep_their_shape_and_fill_the_shortest_column() {
+        let tall = Item { width: 1080, height: 1920, ..Item::default() };
+        let wide = Item { width: 1920, height: 1080, ..Item::default() };
+        let unknown = Item::default();
+        let hinted = Item { shape: 1.5, ..Item::default() };
+        let strip = Item { width: 500, height: 9000, ..Item::default() };
+        assert!((tile_ratio(&tall) - 16.0 / 9.0).abs() < 0.001);
+        assert_eq!(tile_ratio(&unknown), tile_ratio(&wide));
+        assert_eq!(tile_ratio(&hinted), 1.5);
+        assert_eq!(tile_ratio(&strip), 2.0);
+
+        // tall, wide, wide, wide in two columns: the three wide ones stack beside the tall one
+        let r = [tile_ratio(&tall), tile_ratio(&wide), tile_ratio(&wide), tile_ratio(&wide)];
+        let (places, bottom) = pack_columns(r.into_iter(), 2);
+        let cols: Vec<i32> = places.iter().map(|p| p.0).collect();
+        assert_eq!(cols, [0, 1, 1, 1]);
+        assert_eq!((places[3].1, places[3].2), (2, r[1] * 2.0));
+        assert_eq!(bottom.0, 3);
+        // nothing to place
+        assert_eq!(pack_columns(std::iter::empty(), 3), (Vec::new(), (0, 0.0)));
+    }
 }
 
 #[cfg(test)]

@@ -91,7 +91,7 @@ pub async fn search(http: &reqwest::Client, key: &str, q: &Query) -> Result<Page
                 source: "unsplash".into(),
                 page_url: p.links.html,
                 full_url: format!("{}&w={w}&fm=jpg&q=88", p.urls.raw),
-                thumb_url: format!("{}&w=480&h=270&fit=crop&fm=jpg&q=70", p.urls.raw),
+                thumb_url: format!("{}&{}&fit=crop&fm=jpg&q=70", p.urls.raw, super::thumb_box(w, h)),
                 preview_url: format!("{}&w=1600&fm=jpg&q=80", p.urls.raw),
                 width: w,
                 height: h,

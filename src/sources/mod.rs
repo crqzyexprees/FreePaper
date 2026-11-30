@@ -223,6 +223,19 @@ impl SourceKind {
         }
     }
 
+    /// Every source in the order lists show them: by name, then the two that
+    /// aren't websites — "On this computer" and, last, "My sources".
+    pub fn listed() -> Vec<SourceKind> {
+        let mut kinds = SourceKind::ALL.to_vec();
+        let pinned = |k: &SourceKind| match k {
+            SourceKind::Custom => 2,
+            SourceKind::Local => 1,
+            _ => 0,
+        };
+        kinds.sort_by_key(|k| (pinned(k), k.name().to_lowercase()));
+        kinds
+    }
+
     /// Whether search text is used. Sources that ignore it are left out of
     /// "All sources" when you search for something specific.
     pub fn uses_query(self) -> bool {
@@ -312,6 +325,9 @@ pub struct Query {
     pub nsfw: bool,
     /// Look for video wallpapers instead of pictures.
     pub videos: bool,
+    /// Browsing pictures and animated ones together: a source asked once for
+    /// both kinds (the person's own sources) returns all it has.
+    pub everything: bool,
 }
 
 impl Default for Query {
@@ -325,6 +341,7 @@ impl Default for Query {
             cursor: None,
             nsfw: false,
             videos: false,
+            everything: false,
         }
     }
 }
@@ -421,6 +438,17 @@ fn fit(w: u32, h: u32, max: u32) -> (u32, u32) {
         (max, (h as u64 * max as u64 / w as u64) as u32)
     } else {
         ((w as u64 * max as u64 / h as u64) as u32, max)
+    }
+}
+
+/// `w=…&h=…` for an image service that crops to the box asked for: 480×270 for
+/// wide pictures, a tall box in the picture's own shape (up to 1:2) for tall ones.
+pub(crate) fn thumb_box(width: u32, height: u32) -> String {
+    if height > width && width > 0 {
+        let tall = (360.0 * (height as f32 / width as f32).min(2.0)).round() as u32;
+        format!("w=360&h={tall}")
+    } else {
+        "w=480&h=270".to_string()
     }
 }
 

@@ -30,6 +30,9 @@ pub struct Item {
     /// `page_url` has the big one (looked up when the wallpaper is opened or used).
     #[serde(default)]
     pub resolve_full: bool,
+    /// Height ÷ width, for sources that know the picture's shape but not its size. 0 = unknown.
+    #[serde(default)]
+    pub shape: f32,
 }
 
 impl Item {

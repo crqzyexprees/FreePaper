@@ -402,7 +402,10 @@ static META: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<(?:meta|link)
 
 /// The big picture on a wallpaper's own page: an image the page marks as the
 /// main one, else the picture it offers for sharing.
-pub fn find_full(html: &str, base: &Url) -> Option<String> {
+pub fn find_full(html: &str, base: &Url, animated: bool) -> Option<String> {
+    if animated {
+        return find_moving(html, base);
+    }
     const MAIN: [&str; 6] = ["wallpaper", "main-image", "main_image", "full", "original", "hero"];
     let marked = IMG.find_iter(html).find_map(|m| {
         let a = attrs(m.as_str());
@@ -425,6 +428,33 @@ pub fn find_full(html: &str, base: &Url) -> Option<String> {
     })
 }
 
+/// The file behind a GIF or video on its own page: the page's video if it names
+/// one (smaller and smoother than a GIF), else its GIF. Never a still — a page's
+/// share picture is often one frame, and that would turn the GIF into a photo.
+fn find_moving(html: &str, base: &Url) -> Option<String> {
+    let metas: Vec<(HashMap<String, String>, bool)> = META
+        .find_iter(html)
+        .map(|m| attrs(m.as_str()))
+        .map(|a| {
+            let name = a.get("property").or(a.get("name")).map(|n| n.to_ascii_lowercase()).unwrap_or_default();
+            let video = matches!(name.as_str(), "og:video" | "og:video:url" | "og:video:secure_url" | "twitter:player:stream");
+            (a, video)
+        })
+        .collect();
+    let content = |a: &HashMap<String, String>| a.get("content").and_then(|u| resolve(base, u)).filter(|u| !is_junk(u));
+    let video = metas.iter().filter(|(_, video)| *video).filter_map(|(a, _)| content(a)).find(|u| {
+        let ext = ext_of(u);
+        ext != "gif" && is_animated_ext(&ext)
+    });
+    video.or_else(|| {
+        metas.iter().filter(|(a, video)| {
+            !video && a.get("property").or(a.get("name")).is_some_and(|n| n.eq_ignore_ascii_case("og:image") || n.eq_ignore_ascii_case("twitter:image"))
+        })
+        .filter_map(|(a, _)| content(a))
+        .find(|u| ext_of(u) == "gif")
+    })
+}
+
 static FULL_URLS: LazyLock<tokio::sync::Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 
 /// For an item that only knows a small picture, look on its own page for the
@@ -444,7 +474,7 @@ pub async fn with_full(http: &reqwest::Client, item: &Item) -> Item {
             let resp = http.get(url).timeout(Duration::from_secs(15)).send().await.ok()?;
             let base = resp.url().clone();
             let bytes = resp.error_for_status().ok()?.bytes().await.ok()?;
-            (bytes.len() <= MAX_BODY).then(|| find_full(&String::from_utf8_lossy(&bytes), &base)).flatten()
+            (bytes.len() <= MAX_BODY).then(|| find_full(&String::from_utf8_lossy(&bytes), &base, item.is_animated())).flatten()
         };
         let full = found.await.unwrap_or_else(|| item.full_url.clone());
         known.insert(item.id.clone(), full);
@@ -571,6 +601,19 @@ pub async fn fetch(http: &reqwest::Client, src: &CustomSource, text: &str, page:
     Ok((from_html(&html, &base, &src.name), Shape::WebPage))
 }
 
+/// What one source's page adds to a search. A page that is mostly GIFs and videos
+/// is a GIF site: it shows them whichever kind is being browsed, since the person
+/// added it for those (its few stills are logos and buttons). Any other page shows
+/// stills when pictures are browsed and its moving ones when those are.
+fn for_mode(items: Vec<Item>, videos: bool, everything: bool) -> Vec<Item> {
+    if everything {
+        return items;
+    }
+    let moving = items.iter().filter(|i| i.is_animated()).count();
+    let want_moving = videos || moving * 2 > items.len();
+    items.into_iter().filter(|i| i.is_animated() == want_moving).collect()
+}
+
 /// One page from every added source, mixed together.
 pub async fn search(http: &reqwest::Client, list: &[CustomSource], q: &Query) -> Result<Page> {
     let mut jobs = Vec::new();
@@ -590,7 +633,7 @@ pub async fn search(http: &reqwest::Client, list: &[CustomSource], q: &Query) ->
         match result {
             Ok((items, _)) => {
                 has_more |= src.url.contains("{page}") && !items.is_empty();
-                lists.push(items.into_iter().filter(|i| i.is_animated() == q.videos).collect::<Vec<_>>());
+                lists.push(for_mode(items, q.videos, q.everything));
             }
             Err(e) => errors.push(format!("{}: {e:#}", src.name)),
         }
@@ -702,10 +745,35 @@ mod tests {
         assert!(items[2].resolve_full && items[2].page_url == "https://site.com/w/two" && !items[1].resolve_full);
 
         let detail = r#"<meta property="og:image" content="/social/two.jpg"><img id="wallpaper" src="/full/two.png">"#;
-        assert_eq!(find_full(detail, &base).as_deref(), Some("https://site.com/full/two.png"));
+        assert_eq!(find_full(detail, &base, false).as_deref(), Some("https://site.com/full/two.png"));
         let detail = r#"<img src="/x.jpg"><meta content="/social/two.jpg" property="og:image">"#;
-        assert_eq!(find_full(detail, &base).as_deref(), Some("https://site.com/social/two.jpg"));
-        assert_eq!(find_full("<p>nothing</p>", &base), None);
+        assert_eq!(find_full(detail, &base, false).as_deref(), Some("https://site.com/social/two.jpg"));
+        assert_eq!(find_full("<p>nothing</p>", &base, false), None);
+    }
+
+    #[test]
+    fn gif_sites() {
+        let it = |url: &str| Item { full_url: url.into(), ..Item::default() };
+        let names = |v: Vec<Item>| v.into_iter().map(|i| i.full_url).collect::<Vec<_>>();
+        // a GIF site shows its GIFs even while pictures are browsed, minus its decorations
+        let gif_site = || vec![it("a.gif"), it("logo.png"), it("b.mp4")];
+        assert_eq!(names(for_mode(gif_site(), false, false)), ["a.gif", "b.mp4"]);
+        assert_eq!(names(for_mode(gif_site(), true, false)), ["a.gif", "b.mp4"]);
+        // a picture site keeps the two kinds apart
+        let mixed = || vec![it("a.jpg"), it("b.jpg"), it("c.gif")];
+        assert_eq!(names(for_mode(mixed(), false, false)), ["a.jpg", "b.jpg"]);
+        assert_eq!(names(for_mode(mixed(), false, true)), ["a.jpg", "b.jpg", "c.gif"]);
+        assert_eq!(names(for_mode(mixed(), true, false)), ["c.gif"]);
+
+        // opening a GIF: the page's video, else its GIF, never its still share picture
+        let base = Url::parse("https://site.com/gifs/1").unwrap();
+        let page = r#"<meta property="og:image" content="/m/1.webp"><meta property="og:image" content="/m/1.gif">
+            <meta property="og:video" content="/m/1.mp4">"#;
+        assert_eq!(find_full(page, &base, true).as_deref(), Some("https://site.com/m/1.mp4"));
+        assert_eq!(find_full(page, &base, false).as_deref(), Some("https://site.com/m/1.webp"));
+        let no_video = r#"<meta property="og:image" content="/m/1.png"><meta name="twitter:image" content="/m/1.gif">"#;
+        assert_eq!(find_full(no_video, &base, true).as_deref(), Some("https://site.com/m/1.gif"));
+        assert_eq!(find_full(r#"<meta property="og:image" content="/m/1.png">"#, &base, true), None);
     }
 
     #[test]
@@ -719,6 +787,28 @@ mod tests {
         assert!(!robots_allow("User-agent: *\nDisallow: /\n", "/anything"));
         assert!(robots_allow("", "/anything") && robots_allow("User-agent: *\nDisallow:\n", "/x"));
         assert!(!robots_allow("User-agent: a\nUser-agent: *\nDisallow: /x\n", "/x/y"));
+    }
+
+    /// Dev aid: `FREEPAPER_PROBE=<address> cargo test live_probe -- --ignored --nocapture`
+    /// prints what a source at that address would show.
+    #[tokio::test]
+    #[ignore = "hits the site named in FREEPAPER_PROBE"]
+    async fn live_probe() {
+        let Ok(address) = std::env::var("FREEPAPER_PROBE") else { return };
+        let http = crate::net::client().unwrap();
+        match fetch(&http, &src(&address, ""), "wallpaper", 1).await {
+            Ok((items, shape)) => {
+                let moving = items.iter().filter(|i| i.is_animated()).count();
+                println!("{address}: {shape:?}, {} items, {moving} animated", items.len());
+                for i in items.iter().take(4) {
+                    println!("  full {}\n  thumb {}\n  detail {} {}", i.full_url, i.thumb_url, i.resolve_full, i.page_url);
+                }
+                if let Some(first) = items.iter().find(|i| i.resolve_full) {
+                    println!("  opened: {}", with_full(&http, first).await.full_url);
+                }
+            }
+            Err(e) => println!("{address}: {e:#}"),
+        }
     }
 
     #[tokio::test]
