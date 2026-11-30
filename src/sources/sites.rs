@@ -39,7 +39,7 @@ pub async fn image_turn(url: &str) {
 }
 
 /// Fetch a page politely. `None` when the site has no such page.
-async fn get(http: &reqwest::Client, site: &'static str, url: &str) -> Result<Option<(String, reqwest::Url)>> {
+pub(crate) async fn get(http: &reqwest::Client, site: &'static str, url: &str) -> Result<Option<(String, reqwest::Url)>> {
     let wait = {
         let mut last = LAST_REQUEST.lock().await;
         let now = Instant::now();

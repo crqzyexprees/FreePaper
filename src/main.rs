@@ -591,9 +591,8 @@ impl App {
             let tiles: Vec<Tile> = new_items.iter().map(|i| tile_for(i, st.favorites.contains(&i.id))).collect();
             (st.browse.model.clone(), new_items, tiles, st.browse.generation)
         };
-        for t in tiles {
-            model.push(t);
-        }
+        // one notification for the whole batch instead of one per tile
+        model.extend(tiles);
         self.load_thumbs(ListKind::Browse, new_items, generation);
     }
 

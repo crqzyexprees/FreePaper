@@ -4,6 +4,7 @@
 
 pub mod bing;
 pub mod custom;
+pub mod fandom;
 pub mod gifs;
 pub mod local;
 pub mod pexels;
@@ -36,6 +37,11 @@ pub enum SourceKind {
     WallHere,
     WallpaperSafari,
     WallpaperCave,
+    Safebooru,
+    Konachan,
+    Yandere,
+    DeviantArt,
+    MoeWalls,
     /// Wallpapers already installed on this computer.
     Local,
     /// Addresses the person added themselves.
@@ -51,7 +57,7 @@ pub enum Auth {
 }
 
 impl SourceKind {
-    pub const ALL: [SourceKind; 15] = [
+    pub const ALL: [SourceKind; 20] = [
         SourceKind::Wallhaven,
         SourceKind::Unsplash,
         SourceKind::Pexels,
@@ -65,6 +71,11 @@ impl SourceKind {
         SourceKind::WallHere,
         SourceKind::WallpaperSafari,
         SourceKind::WallpaperCave,
+        SourceKind::Safebooru,
+        SourceKind::Konachan,
+        SourceKind::Yandere,
+        SourceKind::DeviantArt,
+        SourceKind::MoeWalls,
         SourceKind::Local,
         SourceKind::Custom,
     ];
@@ -85,6 +96,11 @@ impl SourceKind {
             SourceKind::WallHere => "wallhere",
             SourceKind::WallpaperSafari => "wallpapersafari",
             SourceKind::WallpaperCave => "wallpapercave",
+            SourceKind::Safebooru => "safebooru",
+            SourceKind::Konachan => "konachan",
+            SourceKind::Yandere => "yandere",
+            SourceKind::DeviantArt => "deviantart",
+            SourceKind::MoeWalls => "moewalls",
             SourceKind::Local => "local",
             SourceKind::Custom => "custom",
         }
@@ -110,6 +126,11 @@ impl SourceKind {
             SourceKind::WallHere => "WallHere",
             SourceKind::WallpaperSafari => "WallpaperSafari",
             SourceKind::WallpaperCave => "Wallpaper Cave",
+            SourceKind::Safebooru => "Safebooru",
+            SourceKind::Konachan => "Konachan",
+            SourceKind::Yandere => "yande.re",
+            SourceKind::DeviantArt => "DeviantArt",
+            SourceKind::MoeWalls => "MoeWalls",
             SourceKind::Local => "On this computer",
             SourceKind::Custom => "My sources",
         }
@@ -127,6 +148,11 @@ impl SourceKind {
             SourceKind::WallHere => "Large searchable library. Pictures are up to 1600 px wide (the original needs the site's own download page). No key needed.",
             SourceKind::WallpaperSafari => "Themed pages of wallpapers. Your search words pick the closest page. No key needed.",
             SourceKind::WallpaperCave => "Fan-made albums: games, films, anime, teams. Search by album name, e.g. “forest” or “spider man”. The site limits how fast pictures load, so only 8 are shown per search and they appear one by one. No key needed.",
+            SourceKind::Safebooru => "Anime and game fan art, safe-for-work only. Search by one series or character name, e.g. “one piece” or “hatsune miku”. Shown only when you search, a few per page. No key needed.",
+            SourceKind::Konachan => "Anime wallpapers in high resolution. Search by one series or character name. Shown only when you search. No key needed.",
+            SourceKind::Yandere => "High-resolution anime art and scans. Search by one series or character name. Shown only when you search. No key needed.",
+            SourceKind::DeviantArt => "Fan art for every fandom. Shown only when you search. Pictures are about 1200 px wide (the original is on the artist's page). No key needed.",
+            SourceKind::MoeWalls => "Animated anime and game wallpapers (Filters → Videos & GIFs). These are the site's 720p previews; the full-quality file is on its page. No key needed.",
             SourceKind::Local => "Wallpapers already installed here: your system's own (such as Fedora's and KDE's) and any you installed. Works offline.",
             SourceKind::Custom => "The websites and APIs you added yourself under “Your own sources” below.",
             SourceKind::Giphy => "GIFs (Filters → Videos & GIFs). Mostly small and short; best for fun. Needs a free API key.",
@@ -160,6 +186,8 @@ impl SourceKind {
             SourceKind::Custom => "Not filtered — what you see depends on the addresses you add.",
             SourceKind::Pixabay => "NSFW: switching it on turns off Pixabay's safe search (adult-flagged pictures and videos can appear). No extra key needed.",
             SourceKind::WallHere => "NSFW: switching it on turns off WallHere's own NSFW filter. No key needed.",
+            SourceKind::Konachan | SourceKind::Yandere => "NSFW: switching it on also shows posts the site rates questionable or explicit.",
+            SourceKind::DeviantArt => "NSFW: switching it on also shows pieces marked mature, where the feed includes them.",
             SourceKind::Giphy | SourceKind::Tenor => "NSFW: switching it on loosens the content filter; nothing explicit is offered.",
             _ => "",
         }
@@ -197,7 +225,7 @@ impl SourceKind {
 
     /// Has nothing but GIFs/videos, so it sits out picture searches.
     pub fn animated_only(self) -> bool {
-        matches!(self, SourceKind::Giphy | SourceKind::Tenor | SourceKind::Wallsflow)
+        matches!(self, SourceKind::Giphy | SourceKind::Tenor | SourceKind::Wallsflow | SourceKind::MoeWalls)
     }
 }
 
@@ -309,7 +337,8 @@ pub async fn search(kind: SourceKind, http: &reqwest::Client, creds: &Creds, q: 
             SourceKind::Giphy if q.videos => gifs::giphy(http, key()?, q).await,
             SourceKind::Tenor if q.videos => gifs::tenor(http, key()?, q).await,
             SourceKind::Wallsflow if q.videos => gifs::wallsflow(http, q).await,
-            SourceKind::Giphy | SourceKind::Tenor | SourceKind::Wallsflow => Ok(Page::empty()),
+            SourceKind::MoeWalls if q.videos => fandom::moewalls(http, q).await,
+            SourceKind::Giphy | SourceKind::Tenor | SourceKind::Wallsflow | SourceKind::MoeWalls => Ok(Page::empty()),
             _ if q.videos => Ok(Page::empty()),
             SourceKind::Wallhaven => wallhaven::search(http, creds.key.as_deref(), q).await,
             SourceKind::Unsplash => unsplash::search(http, key()?, q).await,
@@ -321,6 +350,10 @@ pub async fn search(kind: SourceKind, http: &reqwest::Client, creds: &Creds, q: 
             }
             SourceKind::WallpapersCraft => wallpaperscraft::search(http, q).await,
             SourceKind::Local => local::search(q).await,
+            SourceKind::Safebooru => fandom::safebooru(http, q).await,
+            SourceKind::Konachan => fandom::konachan(http, q).await,
+            SourceKind::Yandere => fandom::yandere(http, q).await,
+            SourceKind::DeviantArt => fandom::deviantart(http, q).await,
             SourceKind::WallHere => sites::wallhere(http, q).await,
             SourceKind::WallpaperSafari => sites::safari(http, q).await,
             SourceKind::WallpaperCave => sites::cave(http, q).await,

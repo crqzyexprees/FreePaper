@@ -16,6 +16,9 @@ Written in Rust with [Slint](https://slint.dev) (GPU-rendered via Skia). Network
   | WallpapersCraft | nothing (pre-sized to your resolution; single-tag search) |
   | Bing daily | nothing (photo of the day, last ~2 weeks) |
   | On this computer | nothing — the wallpapers your system already has (Fedora's, KDE's, ones you installed); works offline |
+  | Safebooru, Konachan, yande.re | nothing — anime and game fan art; search by a series or character name |
+  | DeviantArt | nothing — fan art for any fandom, about 1200 px wide |
+  | MoeWalls | nothing — animated anime and game wallpapers (720p previews) |
   | WallHere | nothing (pictures up to 1600 px wide) |
   | WallpaperSafari | nothing (search words pick the closest themed page) |
   | Wallpaper Cave | nothing (search by album name) |
