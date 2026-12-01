@@ -55,11 +55,11 @@ pub async fn download_and_apply(
     paths: &Paths,
     item: &Item,
     unsplash_key: Option<String>,
-    framing: plasma::Framing,
+    shown: plasma::Shown,
 ) -> Result<PathBuf> {
     let dest = download_full(http, paths, item).await?;
     // a part the person chose is cut out into a hidden folder beside the wallpapers
-    plasma::apply_framed(&dest, framing, &paths.wallpapers.join(".crops")).await?;
+    plasma::apply_framed(&dest, &shown, &paths.wallpapers.join(".crops")).await?;
     if let (Some(url), Some(key)) = (&item.download_ping, unsplash_key)
         && item.source == "unsplash"
     {
@@ -153,7 +153,7 @@ pub async fn run_next(paths: &Paths) -> Result<Item> {
         crate::library::adopt_folder_files(&store, &paths.wallpapers, &paths.thumbs);
     }
     let item = pick_next(&store, &config.auto, plasma::video_plugin_installed())?;
-    let dest = download_and_apply(&http, paths, &item, config.key(SourceKind::Unsplash), plasma::Framing::Fill).await?;
+    let dest = download_and_apply(&http, paths, &item, config.key(SourceKind::Unsplash), plasma::Shown::default()).await?;
     store.add_history(&item)?;
     if item.local_path().is_none() {
         store.add_download(&item, &dest)?;

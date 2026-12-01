@@ -536,7 +536,7 @@ impl App {
         let io = self.io.clone();
         let key = self.state.borrow().config.key(SourceKind::Unsplash);
         let job = item.clone();
-        let fut = self.spawn_io(async move { autochange::download_and_apply(&io.http, &io.paths, &job, key, plasma::Framing::Fill).await });
+        let fut = self.spawn_io(async move { autochange::download_and_apply(&io.http, &io.paths, &job, key, plasma::Shown::default()).await });
         let app = self.clone();
         spawn_local(async move {
             match fut.await {

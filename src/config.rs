@@ -39,6 +39,9 @@ pub struct Config {
     /// Theme id from `theme::THEMES`; empty until the person picks one on first launch.
     #[serde(default)]
     pub theme: String,
+    /// Don't ask GitHub for a newer version when the app starts.
+    #[serde(default)]
+    pub skip_update_check: bool,
     /// Offer "start hidden in the tray" at login.
     #[serde(default)]
     pub start_in_tray: bool,

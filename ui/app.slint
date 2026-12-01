@@ -860,7 +860,20 @@ export component AppWindow inherits Window {
     in property <float> crop-screen: 0.625; // the screen's
     in-out property <float> crop-at: 0.5;
     in-out property <bool> crop-whole;
-    callback crop-apply(bool, float); // whole picture, where the part sits (0–1)
+    in-out property <int> crop-turn; // quarter turns clockwise
+    in-out property <bool> crop-upscale;
+    callback crop-apply(bool, float, int, bool, bool, bool); // whole picture, where the part sits (0–1), quarter turns, enlarge, AI upscaling, 4× instead of 2×
+    // the pop-up's second tab: AI upscaling with a program FreePaper can install
+    in-out property <int> crop-tab;
+    in property <bool> ai-installed;
+    in property <bool> ai-busy;
+    in property <string> ai-status;
+    in-out property <bool> ai-on;
+    in-out property <bool> ai-four;
+    callback ai-install();
+    callback ai-remove();
+    callback ai-open-page();
+    callback crop-ask(); // the “Crop / rotate…” button
     callback download-preview();
     callback open-in-browser();
     callback close-preview();
@@ -930,6 +943,11 @@ export component AppWindow inherits Window {
     callback theme-chosen(int);
     callback open-plugin-page();
     callback start-in-tray-toggled(bool);
+    // a newer FreePaper is out (its version; empty = none, or not checked)
+    in property <string> update-version;
+    in property <bool> update-check: true;
+    callback update-check-toggled(bool);
+    callback open-update-page();
 
     function maybe-load-more() {
         if ((root.view == 0 || root.view == 5) && !root.busy && root.tiles.length > 0
@@ -1053,6 +1071,14 @@ export component AppWindow inherits Window {
                     text: "Search";
                     primary: true;
                     clicked => { root.search(); }
+                }
+            }
+            if root.update-version != "": VerticalLayout {
+                alignment: center;
+                PaperButton {
+                    text: "⬆ " + root.update-version + " is out";
+                    accent: true;
+                    clicked => { root.open-update-page(); }
                 }
             }
             VerticalLayout {
@@ -1607,6 +1633,11 @@ export component AppWindow inherits Window {
                         text: "Open page ↗";
                         clicked => { root.open-in-browser(); }
                     }
+                    if root.view < 5: PaperButton {
+                        text: "Crop / rotate…";
+                        enabled: !root.applying;
+                        clicked => { root.crop-ask(); }
+                    }
                     PaperButton {
                         text: root.view == 6 ? (root.applying ? "Applying…" : "Apply this setup") : root.view == 5 ? (root.applying ? "Installing…" : "Install & apply") : root.applying ? "Applying…" : "Set as wallpaper";
                         accent: true;
@@ -2050,6 +2081,22 @@ export component AppWindow inherits Window {
                                         toggled(on) => { root.start-in-tray-toggled(on); }
                                     }
                                 }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        text: "Look for a new version when FreePaper starts";
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    PaperSwitch {
+                                        checked: root.update-check;
+                                        toggled(on) => { root.update-check-toggled(on); }
+                                    }
+                                }
+                                Note {
+                                    text: "Asks FreePaper's page on GitHub once per start and shows a button at the top when a newer version is out. Nothing is downloaded or installed by itself.";
+                                }
                                 Note {
                                     text: root.tray-available
                                         ? "Closing the window keeps FreePaper in the tray; choose Quit there to stop it. The Rotation runs with or without this."
@@ -2306,31 +2353,53 @@ export component AppWindow inherits Window {
         card-width: 560px;
         dismissed => { root.crop-open = false; }
 
-        SectionTitle { text: "This wallpaper isn't the shape of your screen"; }
+        SectionTitle { text: "How should it sit on your screen?"; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            PaperButton {
+                text: "Crop & turn";
+                primary: root.crop-tab == 0;
+                clicked => { root.crop-tab = 0; }
+            }
+            PaperButton {
+                text: root.ai-on ? "AI upscaling ✓" : "AI upscaling";
+                primary: root.crop-tab == 1;
+                clicked => { root.crop-tab = 1; }
+            }
+        }
         Note {
-            text: root.crop-whole ? "The whole wallpaper is shown, with the rest of the screen filled in around it." : "Drag the frame to choose the part that fills your screen.";
+            text: root.crop-whole ? "The whole wallpaper is shown, with the rest of the screen filled in around it." : crop-pic.same ? "Turned like this it fills your screen as it is." : "Drag the frame to choose the part that fills your screen.";
         }
         crop-area := Rectangle {
             height: 340px;
-            property <length> pw: root.crop-shape > self.height / self.width ? self.height / root.crop-shape : self.width;
+            // the wallpaper's shape once it is turned
+            property <bool> sideways: mod(root.crop-turn, 2) == 1;
+            property <float> shape: self.sideways ? 1 / max(root.crop-shape, 0.01) : root.crop-shape;
+            property <length> pw: self.shape > self.height / self.width ? self.height / self.shape : self.width;
 
             crop-pic := Rectangle {
-                property <bool> tall: root.crop-shape > root.crop-screen;
+                property <bool> tall: crop-area.shape > root.crop-screen;
+                property <bool> same: abs(crop-area.shape / root.crop-screen - 1) < 0.01;
                 property <length> fw: self.tall ? self.width : self.height / root.crop-screen;
                 property <length> fh: self.tall ? self.width * root.crop-screen : self.height;
                 property <length> fx: self.tall ? 0px : (self.width - self.fw) * root.crop-at;
                 property <length> fy: self.tall ? (self.height - self.fh) * root.crop-at : 0px;
                 width: crop-area.pw;
-                height: crop-area.pw * root.crop-shape;
+                height: crop-area.pw * crop-area.shape;
                 x: (crop-area.width - self.width) / 2;
                 y: (crop-area.height - self.height) / 2;
                 clip: true;
 
                 Image {
-                    width: 100%;
-                    height: 100%;
+                    // laid out as the picture is, then turned about its middle
+                    width: crop-area.sideways ? crop-pic.height : crop-pic.width;
+                    height: crop-area.sideways ? crop-pic.width : crop-pic.height;
+                    x: (crop-pic.width - self.width) / 2;
+                    y: (crop-pic.height - self.height) / 2;
                     source: root.preview-thumb;
                     image-fit: cover;
+                    transform-rotation: root.crop-turn * 90deg;
                 }
                 // what falls outside the screen is dimmed
                 if !root.crop-whole: Rectangle {
@@ -2378,9 +2447,64 @@ export component AppWindow inherits Window {
                 }
             }
         }
-        PaperCheck {
-            text: "Show the whole wallpaper instead";
-            checked <=> root.crop-whole;
+        if root.crop-tab == 0: HorizontalLayout {
+            spacing: 8px;
+            PaperButton {
+                text: "⟲ Turn left";
+                clicked => { root.crop-turn = mod(root.crop-turn + 3, 4); }
+            }
+            PaperButton {
+                text: "⟳ Turn right";
+                clicked => { root.crop-turn = mod(root.crop-turn + 1, 4); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            PaperCheck {
+                text: "Show the whole wallpaper instead";
+                checked <=> root.crop-whole;
+            }
+        }
+        if root.crop-tab == 0: PaperCheck {
+            text: "Enlarge it to my screen's size (smoother edges; a video takes longer)";
+            checked <=> root.crop-upscale;
+        }
+        if root.crop-tab == 1 && !root.ai-installed: Note {
+            text: "AI upscaling redraws a small wallpaper at 2× or 4× its size, using your graphics chip. It needs waifu2x, a free program made by others. FreePaper can install it for you: a 35 MB download from its maker's page on GitHub, checked before use and kept in FreePaper's own folder. It only ever runs when you switch it on here.";
+        }
+        if root.crop-tab == 1 && !root.ai-installed: HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            PaperButton {
+                text: root.ai-busy ? "Installing…" : "Install (35 MB)";
+                accent: true;
+                enabled: !root.ai-busy;
+                clicked => { root.ai-install(); }
+            }
+            PaperButton {
+                text: "Its page ↗";
+                clicked => { root.ai-open-page(); }
+            }
+        }
+        if root.crop-tab == 1 && root.ai-installed: PaperCheck {
+            text: "Use AI upscaling for this wallpaper";
+            checked <=> root.ai-on;
+        }
+        if root.crop-tab == 1 && root.ai-installed: PaperCheck {
+            text: "4× instead of 2× (much slower)";
+            checked <=> root.ai-four;
+        }
+        if root.crop-tab == 1 && root.ai-installed: Note {
+            text: "A picture takes seconds. A GIF or video is redrawn frame by frame: expect minutes, and clips over about a minute are refused. A result bigger than your screen is brought back down to its size.";
+        }
+        if root.crop-tab == 1 && root.ai-installed: HorizontalLayout {
+            alignment: start;
+            PaperButton {
+                text: "Remove the upscaler";
+                clicked => { root.ai-remove(); }
+            }
+        }
+        if root.crop-tab == 1 && root.ai-status != "": Note {
+            text: root.ai-status;
+            color: Theme.text;
         }
         HorizontalLayout {
             alignment: end;
@@ -2392,7 +2516,7 @@ export component AppWindow inherits Window {
             PaperButton {
                 text: "Set as wallpaper";
                 accent: true;
-                clicked => { root.crop-apply(root.crop-whole, root.crop-at); }
+                clicked => { root.crop-apply(root.crop-whole, root.crop-at, root.crop-turn, root.crop-upscale, root.ai-on, root.ai-four); }
             }
         }
     }

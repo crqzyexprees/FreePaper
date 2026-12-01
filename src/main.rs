@@ -32,6 +32,8 @@ mod setups;
 mod setups_view;
 mod transfer;
 mod transfer_view;
+mod update;
+mod upscale;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -190,6 +192,10 @@ struct State {
     applying: bool,
     /// the screen's height ÷ width when the crop pop-up was opened
     crop_screen: f32,
+    /// and the wallpaper's own height ÷ width
+    crop_shape: f32,
+    /// and the screen's size, for enlarging to
+    crop_size: Option<(u32, u32)>,
     downloading: bool,
     config: Config,
     /// Config as it was when Settings opened, to see what changed on close.
@@ -1410,6 +1416,16 @@ impl App {
         if self.state.borrow().view == setups_view::VIEW {
             return self.setup_apply();
         }
+        self.ask_framing(false);
+    }
+
+    /// Set the wallpaper in the Preview — after asking how to show it when its
+    /// shape is unlike the screen's, or (`always`, the "Crop / rotate…" button)
+    /// whenever the person wants to turn it or choose a part themselves.
+    fn ask_framing(self: &Rc<Self>, always: bool) {
+        if self.state.borrow().view >= packs_view::VIEW {
+            return;
+        }
         let item = {
             let st = self.state.borrow();
             if st.applying {
@@ -1421,23 +1437,42 @@ impl App {
         // a wallpaper shaped unlike the screen: the person chooses the part to show
         let app = self.clone();
         spawn_local(async move {
-            let screen = app.spawn_io(async { Ok(plasma::screen_shape().await) }).await.ok().flatten();
+            let size = app.spawn_io(async { Ok(plasma::screen_size().await) }).await.ok().flatten();
+            let screen = size.map(|(w, h)| h as f32 / w as f32);
             let still_open = app.state.borrow().preview.as_ref().is_some_and(|p| p.id == item.id);
             if !still_open {
                 return;
             }
-            match screen.zip(app.shape_of_item(&item)) {
-                Some((screen, shape)) if (shape / screen).ln().abs() > CROP_ASK => {
-                    app.state.borrow_mut().crop_screen = screen;
-                    if let Some(ui) = app.ui.upgrade() {
-                        ui.set_crop_shape(shape);
-                        ui.set_crop_screen(screen);
-                        ui.set_crop_at(0.5);
-                        ui.set_crop_whole(false);
-                        ui.set_crop_open(true);
+            let Some(ui) = app.ui.upgrade() else { return };
+            // asked for by hand: a wallpaper of unknown size is as its thumbnail shows it
+            let seen = ui.get_preview_thumb().size();
+            let shape = app
+                .shape_of_item(&item)
+                .or_else(|| (always && seen.width > 0).then(|| seen.height as f32 / seen.width as f32));
+            match screen.zip(shape) {
+                Some((screen, shape)) if always || (shape / screen).ln().abs() > CROP_ASK => {
+                    {
+                        let mut st = app.state.borrow_mut();
+                        st.crop_screen = screen;
+                        // Plasma gives the scaled size; the display has this many more pixels
+                        let dots = ui.window().scale_factor().max(1.0);
+                        st.crop_size = size.map(|(w, h)| ((w as f32 * dots).round() as u32, (h as f32 * dots).round() as u32));
+                        st.crop_shape = shape;
                     }
+                    ui.set_crop_shape(shape);
+                    ui.set_crop_screen(screen);
+                    ui.set_crop_at(0.5);
+                    ui.set_crop_turn(0);
+                    ui.set_crop_upscale(false);
+                    ui.set_crop_tab(0);
+                    ui.set_ai_on(false);
+                    ui.set_ai_status("".into());
+                    ui.set_ai_installed(upscale::find(&app.data_dir()).is_some());
+                    ui.set_crop_whole(false);
+                    ui.set_crop_open(true);
                 }
-                _ => app.apply_item(item, plasma::Framing::Fill),
+                _ if always => app.set_status("Couldn't read your screen's shape from Plasma, so there is nothing to crop to."),
+                _ => app.apply_item(item, plasma::Shown::default()),
             }
         });
     }
@@ -1454,21 +1489,114 @@ impl App {
         }
     }
 
-    /// The crop pop-up was answered: show the whole wallpaper, or the chosen part.
-    fn crop_apply(self: &Rc<Self>, whole: bool, at: f32) {
+    /// The crop pop-up was answered: the wallpaper turned `turn` quarter turns
+    /// clockwise, then shown whole or as the chosen part.
+    fn crop_apply(self: &Rc<Self>, whole: bool, at: f32, turn: i32, upscale: bool, ai: bool, four: bool) {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_crop_open(false);
         }
-        let (item, screen) = {
+        let (item, screen, shape, size) = {
             let st = self.state.borrow();
             let Some(item) = st.preview.clone() else { return };
-            (item, st.crop_screen)
+            (item, st.crop_screen, st.crop_shape, st.crop_size)
         };
-        let framing = if whole { plasma::Framing::Whole } else { plasma::Framing::Crop { at, screen } };
-        self.apply_item(item, framing);
+        let turn = turn.rem_euclid(4) as u8;
+        let turned = if turn % 2 == 1 { 1.0 / shape.max(0.01) } else { shape };
+        let framing = if whole {
+            plasma::Framing::Whole
+        } else if (turned / screen).ln().abs() < 0.01 {
+            plasma::Framing::Fill // already the screen's shape: nothing to cut
+        } else {
+            plasma::Framing::Crop { at, screen }
+        };
+        // AI upscaling only if the person switched it on and the upscaler is there
+        let ai = ai
+            .then(|| upscale::find(&self.data_dir()))
+            .flatten()
+            .map(|engine| plasma::Ai { engine, by: if four { 4 } else { 2 }, screen: size });
+        self.apply_item(item, plasma::Shown { framing, turn, upscale: size.filter(|_| upscale), ai });
     }
 
-    fn apply_item(self: &Rc<Self>, item: Item, framing: plasma::Framing) {
+    /// At startup: ask GitHub whether a newer FreePaper is out, and say so if it is.
+    fn check_for_update(self: &Rc<Self>) {
+        if self.state.borrow().config.skip_update_check {
+            return;
+        }
+        let io = self.io.clone();
+        let fut = self.spawn_io(async move { update::check(&io.http).await });
+        let app = self.clone();
+        spawn_local(async move {
+            match fut.await {
+                Ok(Some(version)) => {
+                    if let Some(ui) = app.ui.upgrade() {
+                        ui.set_update_version(version.as_str().into());
+                    }
+                }
+                Ok(None) => {}
+                // offline, or GitHub is busy: not worth a message
+                Err(e) => eprintln!("update check: {e:#}"),
+            }
+        });
+    }
+
+    fn update_check_toggled(self: &Rc<Self>, on: bool) {
+        self.state.borrow_mut().config.skip_update_check = !on;
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_update_check(on);
+            if !on {
+                ui.set_update_version("".into());
+            }
+        }
+        self.save_config();
+        if on {
+            self.check_for_update();
+        }
+    }
+
+    /// FreePaper's data folder (the Library's file sits in it).
+    fn data_dir(&self) -> std::path::PathBuf {
+        self.io.paths.db.parent().unwrap_or(&self.io.paths.previews).to_path_buf()
+    }
+
+    /// "Install" on the AI upscaling tab: fetch the upscaler, check it, unpack it.
+    fn ai_install(self: &Rc<Self>) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        if ui.get_ai_busy() {
+            return;
+        }
+        ui.set_ai_busy(true);
+        ui.set_ai_status(format!("Downloading {} ({} MB)…", upscale::NAME, upscale::DOWNLOAD_BYTES / 1_000_000).into());
+        let (io, data) = (self.io.clone(), self.data_dir());
+        let scratch = self.io.paths.previews.parent().unwrap_or(&self.io.paths.previews).join("transfer");
+        let fut = self.spawn_io(async move { upscale::install(&io.http, &data, &scratch).await });
+        let app = self.clone();
+        spawn_local(async move {
+            let result = fut.await;
+            let Some(ui) = app.ui.upgrade() else { return };
+            ui.set_ai_busy(false);
+            ui.set_ai_installed(result.is_ok());
+            ui.set_ai_status(match result {
+                Ok(_) => "Installed ✓  Switch it on below for this wallpaper.".into(),
+                Err(e) => format!("Not installed — {e:#}").into(),
+            });
+        });
+    }
+
+    /// "Remove the upscaler": delete the copy FreePaper installed.
+    fn ai_remove(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let data = self.data_dir();
+        let said = match upscale::remove(&data) {
+            Ok(()) if upscale::find(&data).is_some() => "FreePaper's copy is removed; the one installed on this computer is still used.".to_string(),
+            Ok(()) => "The upscaler is removed.".to_string(),
+            Err(e) => format!("Couldn't remove it: {e:#}"),
+        };
+        ui.set_ai_installed(upscale::find(&data).is_some());
+        ui.set_ai_on(false);
+        ui.set_ai_status(said.into());
+    }
+
+    fn apply_item(self: &Rc<Self>, item: Item, shown: plasma::Shown) {
         let unsplash_key = {
             let mut st = self.state.borrow_mut();
             if st.applying {
@@ -1480,13 +1608,17 @@ impl App {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_applying(true);
         }
-        let cutting = matches!(framing, plasma::Framing::Crop { .. }) && item.is_animated();
-        self.set_status(if cutting { "Setting wallpaper — cutting the chosen part out of the video takes a moment…" } else { "Setting wallpaper…" });
+        let remaking = matches!(shown.framing, plasma::Framing::Crop { .. }) || shown.turn != 0 || shown.upscale.is_some();
+        self.set_status(if shown.ai.is_some() && item.is_animated() {
+            "Setting wallpaper — AI upscaling redraws every frame; this can take several minutes…"
+        } else if shown.ai.is_some() {
+            "Setting wallpaper — AI upscaling…"
+        } else if remaking && item.is_animated() { "Setting wallpaper — remaking a video takes a moment…" } else { "Setting wallpaper…" });
 
         let io = self.io.clone();
         let job_item = item.clone();
         let fut = self.spawn_io(async move {
-            autochange::download_and_apply(&io.http, &io.paths, &job_item, unsplash_key, framing).await
+            autochange::download_and_apply(&io.http, &io.paths, &job_item, unsplash_key, shown).await
         });
         let app = self.clone();
         spawn_local(async move {
@@ -1677,6 +1809,7 @@ impl App {
             let cfg = &st.config;
             ui.set_show_nsfw(cfg.show_nsfw);
             ui.set_start_in_tray(cfg.start_in_tray);
+            ui.set_update_check(!cfg.skip_update_check);
             ui.set_tray_available(st.tray_available);
         }
         ui.set_video_plugin_ok(plasma::video_plugin_installed());
@@ -1956,6 +2089,8 @@ fn main() -> Result<()> {
             duplicates: 0,
             applying: false,
             crop_screen: 0.0,
+            crop_shape: 1.0,
+            crop_size: None,
             downloading: false,
             config_before: config.clone(),
             config,
@@ -2019,7 +2154,21 @@ fn main() -> Result<()> {
     });
     on!(on_toggle_favorite, |a, id| a.toggle_favorite(&id));
     on!(on_apply_preview, |a| a.apply_preview());
-    on!(on_crop_apply, |a, whole, at| a.crop_apply(whole, at));
+    on!(on_crop_apply, |a, whole, at, turn, upscale, ai, four| a.crop_apply(whole, at, turn, upscale, ai, four));
+    on!(on_crop_ask, |a| a.ask_framing(true));
+    on!(on_update_check_toggled, |a, on| a.update_check_toggled(on));
+    on!(on_open_update_page, |a| {
+        if let Err(e) = open_url(update::RELEASES_PAGE) {
+            a.set_status(format!("Couldn't open browser: {e}"));
+        }
+    });
+    on!(on_ai_install, |a| a.ai_install());
+    on!(on_ai_remove, |a| a.ai_remove());
+    on!(on_ai_open_page, |a| {
+        if let Err(e) = open_url(upscale::PAGE) {
+            a.set_status(format!("Couldn't open browser: {e}"));
+        }
+    });
     on!(on_download_preview, |a| a.download_preview());
     on!(on_open_in_browser, |a| a.open_in_browser());
     on!(on_close_preview, |a| a.close_preview());
@@ -2039,6 +2188,7 @@ fn main() -> Result<()> {
     app.adopt_downloads();
     app.keep_all_favorites();
     app.trim_cache();
+    app.check_for_update();
     // Dev aid: FREEPAPER_BENCH=<words> benchmarks a search for those words ("1" = the home feed).
     if let Some(words) = std::env::var("FREEPAPER_BENCH").ok().filter(|w| w != "1") {
         ui.set_query_text(words.into());

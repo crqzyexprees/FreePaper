@@ -24,6 +24,51 @@ pub enum Framing {
     Crop { at: f32, screen: f32 },
 }
 
+/// Everything the person chose about how a wallpaper is shown.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Shown {
+    pub framing: Framing,
+    /// quarter turns clockwise
+    pub turn: u8,
+    /// enlarge a smaller wallpaper to this screen size (width, height) with a
+    /// sharper scaler than the desktop's own
+    pub upscale: Option<(u32, u32)>,
+    /// redraw it bigger with the AI upscaler first
+    pub ai: Option<Ai>,
+}
+
+/// AI upscaling the person asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ai {
+    pub engine: crate::upscale::Engine,
+    /// 2 or 4 times the size
+    pub by: u8,
+    /// the screen's size: a result bigger than the screen is brought back down to it
+    pub screen: Option<(u32, u32)>,
+}
+
+impl Shown {
+    /// A copy of the file has to be made (the desktop can't do it by itself).
+    fn remakes(&self) -> bool {
+        !self.turn.is_multiple_of(4) || self.upscale.is_some() || self.ai.is_some() || matches!(self.framing, Framing::Crop { .. })
+    }
+}
+
+/// The size a `w`×`h` wallpaper is enlarged to for a screen: filling it
+/// (`cover`) or fitting inside it. `None` = it is big enough already.
+pub fn upscaled(w: u32, h: u32, screen: (u32, u32), cover: bool) -> Option<(u32, u32)> {
+    let (fx, fy) = (screen.0 as f32 / w.max(1) as f32, screen.1 as f32 / h.max(1) as f32);
+    let by = if cover { fx.max(fy) } else { fx.min(fy) };
+    (by > 1.05).then(|| (((w as f32 * by).round() as u32) & !1, ((h as f32 * by).round() as u32) & !1))
+}
+
+/// The size a wallpaper that is bigger than the screen is brought down to. `None` = it is not.
+pub fn shrunk(w: u32, h: u32, screen: (u32, u32), cover: bool) -> Option<(u32, u32)> {
+    let (fx, fy) = (screen.0 as f32 / w.max(1) as f32, screen.1 as f32 / h.max(1) as f32);
+    let by = if cover { fx.max(fy) } else { fx.min(fy) };
+    (by < 0.95).then(|| ((((w as f32 * by).round() as u32) & !1).max(2), (((h as f32 * by).round() as u32) & !1).max(2)))
+}
+
 impl Framing {
     /// Plasma's fill mode number (the same for pictures and the video plugin).
     fn fill_mode(self) -> u8 {
@@ -39,20 +84,19 @@ async fn evaluate(script: String) -> Result<String> {
     send(script).await
 }
 
-/// "2560x1440,2880x1800" → height ÷ width of the biggest screen.
-pub fn parse_screens(text: &str) -> Option<f32> {
+/// "2560x1440,2880x1800" → the biggest screen's (width, height).
+pub fn parse_screens(text: &str) -> Option<(u32, u32)> {
     text.split(',')
         .filter_map(|s| {
             let (w, h) = s.trim().split_once('x')?;
-            let (w, h): (f32, f32) = (w.parse().ok()?, h.parse().ok()?);
-            (w > 0.0 && h > 0.0).then_some((w, h))
+            let (w, h): (u32, u32) = (w.parse().ok()?, h.parse().ok()?);
+            (w > 0 && h > 0).then_some((w, h))
         })
-        .max_by(|a, b| (a.0 * a.1).total_cmp(&(b.0 * b.1)))
-        .map(|(w, h)| h / w)
+        .max_by_key(|&(w, h)| w as u64 * h as u64)
 }
 
-/// The shape of the biggest screen (height ÷ width). Only reads, so it runs in a dry run too.
-pub async fn screen_shape() -> Option<f32> {
+/// The size of the biggest screen, as Plasma lays it out. Only reads, so it runs in a dry run too.
+pub async fn screen_size() -> Option<(u32, u32)> {
     let script = "print(desktops().map(d => { const g = screenGeometry(d.screen); return g.width + 'x' + g.height; }).join(','))";
     parse_screens(&send(script.to_string()).await.ok()?)
 }
@@ -190,13 +234,18 @@ async fn gif_to_mp4(gif: &Path) -> Result<PathBuf> {
 
 /// Write `input` through ffmpeg's picture `filters` to the mp4 `out` (no sound).
 async fn encode(input: &Path, filters: &str, out: &Path) -> Result<()> {
+    encode_from(&[], input, filters, out).await
+}
+
+/// The same, with ffmpeg options for reading the input (a numbered run of pictures, say).
+async fn encode_from(reading: &[&str], input: &Path, filters: &str, out: &Path) -> Result<()> {
     let tmp = out.with_extension("tmp.mp4");
     // Formats the graphics chip can decode, best first; ffmpeg's own default for
     // .mp4 can be old MPEG-4, which plays on the CPU only. `None` = that default.
     let mut last_error = String::new();
     for codec in [Some("libx264"), Some("libopenh264"), Some("libvpx-vp9"), None] {
         let mut cmd = tokio::process::Command::new("ffmpeg");
-        cmd.args(["-y", "-loglevel", "error", "-i"]).arg(input);
+        cmd.args(["-y", "-loglevel", "error"]).args(reading).arg("-i").arg(input);
         if let Some(codec) = codec {
             cmd.args(["-c:v", codec]);
         }
@@ -250,67 +299,204 @@ async fn video_content(file: &Path) -> Result<(u32, u32, u32, u32)> {
     })
 }
 
-/// Cut the chosen screen-shaped part out of `path` into `crops` (emptied of older
-/// cut-outs first: only the one on the desktop is needed). Returns the new file.
-async fn crop_file(path: &Path, at: f32, screen: f32, crops: &Path) -> Result<PathBuf> {
+/// ffmpeg's picture filter for `turn` quarter turns clockwise ("" for none).
+pub fn turn_filter(turn: u8) -> &'static str {
+    match turn % 4 {
+        1 => "transpose=1",
+        2 => "hflip,vflip",
+        3 => "transpose=2",
+        _ => "",
+    }
+}
+
+/// Make the file the desktop will show: `path` turned `turn` quarter turns
+/// clockwise and, with `part` = (at, screen), cut down to the chosen
+/// screen-shaped part. It goes into `crops`, which is emptied of older ones
+/// first: only the one on the desktop is needed.
+async fn shaped_file(path: &Path, shown: &Shown, crops: &Path) -> Result<PathBuf> {
+    let turn = shown.turn % 4;
+    let part = match shown.framing {
+        Framing::Crop { at, screen } => Some((at, screen)),
+        _ => None,
+    };
+    let cover = shown.framing != Framing::Whole;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("wallpaper");
-    let name = format!("{stem}-{:03}-{:04}", (at.clamp(0.0, 1.0) * 100.0).round() as u32, (screen * 1000.0).round() as u32);
+    let cut = part.map(|(at, screen)| format!("-{:03}-{:04}", (at.clamp(0.0, 1.0) * 100.0).round() as u32, (screen * 1000.0).round() as u32));
+    let big = shown.upscale.map(|(w, h)| format!("-u{w}x{h}{}", if cover { "" } else { "f" }));
+    let ai = shown.ai.as_ref().map(|ai| format!("-ai{}", crate::upscale::scale(ai.by)));
+    let name = format!("{stem}-t{turn}{}{}{}", cut.unwrap_or_default(), big.unwrap_or_default(), ai.unwrap_or_default());
     let animated = crate::model::is_animated_ext(&ext);
     let out = crops.join(format!("{name}.{}", if animated { "mp4" } else if ext == "png" { "png" } else { "jpg" }));
     tokio::fs::create_dir_all(crops).await?;
     if let Ok(mut old) = tokio::fs::read_dir(crops).await {
         while let Ok(Some(entry)) = old.next_entry().await {
-            if entry.path() != out {
-                let _ = tokio::fs::remove_file(entry.path()).await;
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = tokio::fs::remove_dir_all(&path).await;
+            } else if path != out {
+                let _ = tokio::fs::remove_file(&path).await;
             }
         }
     }
     if tokio::fs::try_exists(&out).await.unwrap_or(false) {
         return Ok(out);
     }
-    if animated {
-        let (cx, cy, cw, ch) = video_content(path).await?;
-        let (x, y, w, h) = crop_box(cw, ch, screen, at);
-        let mut filters = format!("crop={w}:{h}:{}:{}", cx + x, cy + y);
-        if ext == "gif" {
-            filters = format!("{filters},{}", gif_filters(frame_rate(path).await));
-        }
-        encode(path, &filters, &out).await?;
-        return Ok(out);
+    // pictures in and out of the AI upscaler pass through here
+    let work = crops.join(".work");
+    let made = if animated {
+        shaped_video(path, shown, turn, part, cover, &ext, &work, &out).await
+    } else {
+        shaped_picture(path, shown, turn, part, cover, &work, &out).await
+    };
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    made.map(|()| out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn shaped_video(
+    path: &Path,
+    shown: &Shown,
+    turn: u8,
+    part: Option<(f32, f32)>,
+    cover: bool,
+    ext: &str,
+    work: &Path,
+    out: &Path,
+) -> Result<()> {
+    // black bars a site baked in go first, then the turn, then the chosen part
+    let (cx, cy, cw, ch) = video_content(path).await?;
+    let mut filters = vec![format!("crop={cw}:{ch}:{cx}:{cy}")];
+    if turn != 0 {
+        filters.push(turn_filter(turn).to_string());
     }
-    let (from, to) = (path.to_path_buf(), out.clone());
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let img = image::open(&from).with_context(|| format!("this kind of picture can't be cropped ({})", from.display()))?;
-        let (x, y, w, h) = crop_box(img.width(), img.height(), screen, at);
-        let part = img.crop_imm(x, y, w, h);
+    let (tw, th) = if turn % 2 == 1 { (ch, cw) } else { (cw, ch) };
+    let (mut fw, mut fh) = (tw, th);
+    if let Some((at, screen)) = part {
+        let (x, y, w, h) = crop_box(tw, th, screen, at);
+        filters.push(format!("crop={w}:{h}:{x}:{y}"));
+        (fw, fh) = (w, h);
+    }
+    let Some(ai) = &shown.ai else {
+        if let Some((w, h)) = shown.upscale.and_then(|screen| upscaled(fw, fh, screen, cover)) {
+            filters.push(format!("scale={w}:{h}:flags=lanczos"));
+        }
+        // even sizes, and smoothing for a slow GIF
+        filters.push(gif_filters(if ext == "gif" { frame_rate(path).await } else { None }));
+        return encode(path, &filters.join(","), out).await;
+    };
+    // every frame becomes a picture, is redrawn bigger, and the pictures become a video again
+    let (frames, bigger) = (work.join("in"), work.join("out"));
+    tokio::fs::create_dir_all(&frames).await?;
+    tokio::fs::create_dir_all(&bigger).await?;
+    let split = tokio::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-an", "-vf", &filters.join(","), "-frames:v", &(crate::upscale::MAX_FRAMES + 1).to_string()])
+        .arg(frames.join("%06d.png"))
+        .output()
+        .await
+        .context("running ffmpeg")?;
+    if !split.status.success() {
+        bail!("ffmpeg couldn't read the frames: {}", String::from_utf8_lossy(&split.stderr).trim());
+    }
+    let count = std::fs::read_dir(&frames).map(|d| d.count()).unwrap_or(0);
+    if count > crate::upscale::MAX_FRAMES {
+        bail!("this clip is too long for AI upscaling (more than {} frames) — use “Enlarge” instead", crate::upscale::MAX_FRAMES);
+    }
+    crate::upscale::enlarge(&ai.engine, &frames, &bigger, ai.by).await?;
+    let by = crate::upscale::scale(ai.by) as u32;
+    let (bw, bh) = (fw * by, fh * by);
+    let mut last = Vec::new();
+    let sized = ai.screen.and_then(|screen| shrunk(bw, bh, screen, cover)).or_else(|| shown.upscale.and_then(|screen| upscaled(bw, bh, screen, cover)));
+    if let Some((w, h)) = sized {
+        last.push(format!("scale={w}:{h}:flags=lanczos"));
+    }
+    last.push(gif_filters(None));
+    let rate = format!("{:.3}", frame_rate(path).await.unwrap_or(30.0));
+    encode_from(&["-framerate", &rate], &bigger.join("%06d.png"), &last.join(","), out).await
+}
+
+async fn shaped_picture(
+    path: &Path,
+    shown: &Shown,
+    turn: u8,
+    part: Option<(f32, f32)>,
+    cover: bool,
+    work: &Path,
+    out: &Path,
+) -> Result<()> {
+    let save = |img: image::DynamicImage, to: &Path| -> Result<()> {
         if to.extension().is_some_and(|e| e == "png") {
-            part.save(&to)?;
+            img.save(to)?;
         } else {
-            let file = std::io::BufWriter::new(std::fs::File::create(&to)?);
-            part.to_rgb8().write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(file, 95))?;
+            let file = std::io::BufWriter::new(std::fs::File::create(to)?);
+            img.to_rgb8().write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(file, 95))?;
         }
         Ok(())
+    };
+    let grow = shown.upscale;
+    let resized = move |img: image::DynamicImage, shrink: Option<(u32, u32)>| {
+        let size = shrink
+            .and_then(|screen| shrunk(img.width(), img.height(), screen, cover))
+            .or_else(|| grow.and_then(|screen| upscaled(img.width(), img.height(), screen, cover)));
+        match size {
+            Some((w, h)) => img.resize_exact(w, h, image::imageops::FilterType::Lanczos3),
+            None => img,
+        }
+    };
+    // with AI upscaling the turned and cut picture goes to the upscaler first
+    let (small, bigger) = (work.join("in.png"), work.join("out.png"));
+    let first = if shown.ai.is_some() { small.clone() } else { out.to_path_buf() };
+    if shown.ai.is_some() {
+        tokio::fs::create_dir_all(work).await?;
+    }
+    let (from, direct) = (path.to_path_buf(), shown.ai.is_none());
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let img = image::open(&from).with_context(|| format!("this kind of picture can't be turned or cropped ({})", from.display()))?;
+        let img = match turn {
+            1 => img.rotate90(),
+            2 => img.rotate180(),
+            3 => img.rotate270(),
+            _ => img,
+        };
+        let img = match part {
+            Some((at, screen)) => {
+                let (x, y, w, h) = crop_box(img.width(), img.height(), screen, at);
+                img.crop_imm(x, y, w, h)
+            }
+            None => img,
+        };
+        save(if direct { resized(img, None) } else { img }, &first)
     })
     .await??;
-    Ok(out)
+    let Some(ai) = &shown.ai else { return Ok(()) };
+    crate::upscale::enlarge(&ai.engine, &small, &bigger, ai.by).await?;
+    let (to, screen) = (out.to_path_buf(), ai.screen);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let img = image::open(&bigger).context("the upscaler gave no picture back")?;
+        save(resized(img, screen), &to)
+    })
+    .await??;
+    Ok(())
 }
 
 /// Set a picture, GIF or video file as the wallpaper on all screens.
 pub async fn apply(path: &Path) -> Result<()> {
-    apply_framed(path, Framing::Fill, Path::new("")).await
+    apply_framed(path, &Shown::default(), Path::new("")).await
 }
 
-/// The same, shown the way the person chose. A chosen part is cut out into `crops`.
-pub async fn apply_framed(path: &Path, framing: Framing, crops: &Path) -> Result<()> {
+/// The same, shown the way the person chose. A turned, cut-out or enlarged copy is made in `crops`.
+pub async fn apply_framed(path: &Path, shown: &Shown, crops: &Path) -> Result<()> {
+    let framing = shown.framing;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
     let animated = crate::model::is_animated_ext(ext);
     if animated && !video_plugin_installed() {
         bail!("animated wallpapers need the “{VIDEO_PLUGIN_NAME}” Plasma plugin — see Settings");
     }
-    if let Framing::Crop { at, screen } = framing {
-        let part = crop_file(path, at, screen, crops).await?;
-        let script = if animated { video_script(&part, framing) } else { image_script(&part, framing) };
+    if shown.remakes() {
+        let made = shaped_file(path, shown, crops).await?;
+        let script = if animated { video_script(&made, framing) } else { image_script(&made, framing) };
         return evaluate(script).await.map(|_| ());
     }
     if !animated {
@@ -344,8 +530,16 @@ mod tests {
         assert_eq!(crop_box(1920, 1200, 0.625, 0.7), (0, 0, 1920, 1200));
         assert_eq!(crop_box(304, 540, 0.625, 2.0).1 + 190, 540);
 
-        assert_eq!(parse_screens("2560x1440,2880x1800"), Some(0.625));
-        assert_eq!(parse_screens("1920x1080"), Some(0.5625));
+        assert_eq!(parse_screens("2560x1440,2880x1800"), Some((2880, 1800)));
+        assert_eq!(parse_screens("1920x1080"), Some((1920, 1080)));
+        // enlarging: to cover the screen, to fit inside it, or not at all
+        assert_eq!(upscaled(304, 190, (2560, 1600), true), Some((2560, 1600)));
+        assert_eq!(upscaled(540, 960, (2560, 1600), false), Some((900, 1600)));
+        assert_eq!(upscaled(1080, 1920, (2560, 1600), false), None);
+        assert_eq!(upscaled(3840, 2400, (2560, 1600), true), None);
+        // after AI upscaling: back down to the screen when it overshot
+        assert_eq!(shrunk(4320, 2700, (2880, 1800), true), Some((2880, 1800)));
+        assert_eq!(shrunk(2880, 1800, (2880, 1800), true), None);
         assert_eq!(parse_screens(""), None);
         let log = "[Parsed_cropdetect_0 @ 0x1] x1:328 crop=300:540:330:0\n[Parsed_cropdetect_0 @ 0x1] t:1 crop=304:540:328:0\nframe= 60";
         assert_eq!(parse_cropdetect(log), Some((328, 0, 304, 540)));
@@ -381,6 +575,12 @@ mod live_tests {
     #[tokio::test]
     #[ignore = "runs ffmpeg"]
     async fn live_crop() {
+        let shown = |turn, at: Option<f32>, upscale| super::Shown {
+            framing: at.map_or(super::Framing::Fill, |at| super::Framing::Crop { at, screen: 0.625 }),
+            turn,
+            upscale,
+            ai: None,
+        };
         let dir = std::env::temp_dir().join(format!("freepaper-crop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -394,7 +594,7 @@ mod live_tests {
         assert!(made.success());
         assert_eq!(super::video_content(&clip).await.unwrap(), (328, 0, 304, 540));
         let crops = dir.join(".crops");
-        let part = super::crop_file(&clip, 0.5, 0.625, &crops).await.unwrap();
+        let part = super::shaped_file(&clip, &shown(0, Some(0.5), None), &crops).await.unwrap();
         // the part is the picture's full width and screen-shaped: the bars are gone
         let size = std::process::Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x"])
@@ -405,11 +605,32 @@ mod live_tests {
 
         let still = dir.join("tall.png");
         image::RgbImage::from_pixel(300, 600, image::Rgb([200, 30, 30])).save(&still).unwrap();
-        let cut = super::crop_file(&still, 1.0, 0.625, &crops).await.unwrap();
+        let cut = super::shaped_file(&still, &shown(0, Some(1.0), None), &crops).await.unwrap();
         assert_eq!(image::image_dimensions(&cut).unwrap(), (300, 188));
+        // a phone picture laid on its side, and the phone clip too
+        let side = super::shaped_file(&still, &shown(1, None, None), &crops).await.unwrap();
+        assert_eq!(image::image_dimensions(&side).unwrap(), (600, 300));
+        let side = super::shaped_file(&clip, &shown(3, Some(0.5), None), &crops).await.unwrap();
+        let size = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x"])
+            .arg(&side)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), "486x304");
+        assert_eq!(super::turn_filter(6), "hflip,vflip");
+        // enlarged to a 1280×800 screen: the cut-out part fills it exactly
+        let big = super::shaped_file(&still, &shown(0, Some(0.5), Some((1280, 800))), &crops).await.unwrap();
+        assert_eq!(image::image_dimensions(&big).unwrap(), (1280, 802));
+        let big = super::shaped_file(&clip, &shown(0, Some(0.5), Some((1280, 800))), &crops).await.unwrap();
+        let size = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x"])
+            .arg(&big)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), "1280x800");
         // only the newest cut-out is kept
         assert_eq!(std::fs::read_dir(&crops).unwrap().count(), 1);
-        println!("screen shape: {:?}", super::screen_shape().await);
+        println!("screen size: {:?}", super::screen_size().await);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
