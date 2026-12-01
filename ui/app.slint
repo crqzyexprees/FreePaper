@@ -854,6 +854,13 @@ export component AppWindow inherits Window {
     callback open-tile(string);
     callback toggle-favorite(string);
     callback apply-preview();
+    // "Set as wallpaper" for a wallpaper shaped unlike the screen: choose the part to show
+    in-out property <bool> crop-open;
+    in property <float> crop-shape: 1; // the wallpaper's height ÷ width
+    in property <float> crop-screen: 0.625; // the screen's
+    in-out property <float> crop-at: 0.5;
+    in-out property <bool> crop-whole;
+    callback crop-apply(bool, float); // whole picture, where the part sits (0–1)
     callback download-preview();
     callback open-in-browser();
     callback close-preview();
@@ -2285,6 +2292,107 @@ export component AppWindow inherits Window {
             PaperButton {
                 text: "Close";
                 clicked => { root.close-picker(); }
+            }
+        }
+    }
+
+    // ---- pop-up: which part of a differently shaped wallpaper fills the screen ----
+    Dialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        open: root.crop-open;
+        card-width: 560px;
+        dismissed => { root.crop-open = false; }
+
+        SectionTitle { text: "This wallpaper isn't the shape of your screen"; }
+        Note {
+            text: root.crop-whole ? "The whole wallpaper is shown, with the rest of the screen filled in around it." : "Drag the frame to choose the part that fills your screen.";
+        }
+        crop-area := Rectangle {
+            height: 340px;
+            property <length> pw: root.crop-shape > self.height / self.width ? self.height / root.crop-shape : self.width;
+
+            crop-pic := Rectangle {
+                property <bool> tall: root.crop-shape > root.crop-screen;
+                property <length> fw: self.tall ? self.width : self.height / root.crop-screen;
+                property <length> fh: self.tall ? self.width * root.crop-screen : self.height;
+                property <length> fx: self.tall ? 0px : (self.width - self.fw) * root.crop-at;
+                property <length> fy: self.tall ? (self.height - self.fh) * root.crop-at : 0px;
+                width: crop-area.pw;
+                height: crop-area.pw * root.crop-shape;
+                x: (crop-area.width - self.width) / 2;
+                y: (crop-area.height - self.height) / 2;
+                clip: true;
+
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.preview-thumb;
+                    image-fit: cover;
+                }
+                // what falls outside the screen is dimmed
+                if !root.crop-whole: Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: crop-pic.tall ? crop-pic.width : crop-pic.fx;
+                    height: crop-pic.tall ? crop-pic.fy : crop-pic.height;
+                    background: #000000b8;
+                }
+                if !root.crop-whole: Rectangle {
+                    x: crop-pic.tall ? 0 : crop-pic.fx + crop-pic.fw;
+                    y: crop-pic.tall ? crop-pic.fy + crop-pic.fh : 0;
+                    width: crop-pic.tall ? crop-pic.width : crop-pic.width - crop-pic.fx - crop-pic.fw;
+                    height: crop-pic.tall ? crop-pic.height - crop-pic.fy - crop-pic.fh : crop-pic.height;
+                    background: #000000b8;
+                }
+                if !root.crop-whole: Rectangle {
+                    x: crop-pic.fx;
+                    y: crop-pic.fy;
+                    width: crop-pic.fw;
+                    height: crop-pic.fh;
+                    border-width: 2px;
+                    border-color: Theme.primary;
+                }
+                TouchArea {
+                    enabled: !root.crop-whole;
+                    mouse-cursor: move;
+                    function place() {
+                        if (crop-pic.tall && crop-pic.height > crop-pic.fh) {
+                            root.crop-at = clamp((self.mouse-y - crop-pic.fh / 2) / (crop-pic.height - crop-pic.fh), 0, 1);
+                        } else if (!crop-pic.tall && crop-pic.width > crop-pic.fw) {
+                            root.crop-at = clamp((self.mouse-x - crop-pic.fw / 2) / (crop-pic.width - crop-pic.fw), 0, 1);
+                        }
+                    }
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down) {
+                            self.place();
+                        }
+                    }
+                    moved => {
+                        if (self.pressed) {
+                            self.place();
+                        }
+                    }
+                }
+            }
+        }
+        PaperCheck {
+            text: "Show the whole wallpaper instead";
+            checked <=> root.crop-whole;
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            PaperButton {
+                text: "Cancel";
+                clicked => { root.crop-open = false; }
+            }
+            PaperButton {
+                text: "Set as wallpaper";
+                accent: true;
+                clicked => { root.crop-apply(root.crop-whole, root.crop-at); }
             }
         }
     }

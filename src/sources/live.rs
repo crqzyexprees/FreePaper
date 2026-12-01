@@ -106,8 +106,8 @@ pub fn desktophut_parse(html: &str, page: u32) -> Page {
                 full_url: format!("https://media.desktophut.com/previews/{slug}-player.mp4"),
                 thumb_url: c[3].to_string(),
                 preview_url: c[3].to_string(),
-                width: 960,
-                height: 540,
+                // no size: the listing says 480×270 for every card, phone wallpapers
+                // included, so the tile takes its shape from the picture itself
                 category: title.trim_end_matches(" Live Wallpaper").to_string(),
                 credit: "desktophut.com — 540p clip; the full-quality file is on its page".into(),
                 ..Item::default()

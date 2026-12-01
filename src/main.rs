@@ -188,6 +188,8 @@ struct State {
     prints_generation: u64,
     duplicates: usize,
     applying: bool,
+    /// the screen's height ÷ width when the crop pop-up was opened
+    crop_screen: f32,
     downloading: bool,
     config: Config,
     /// Config as it was when Settings opened, to see what changed on close.
@@ -265,6 +267,10 @@ fn tile_ratio(item: &Item) -> f32 {
     };
     ratio.clamp(0.42, 2.0)
 }
+
+/// How far (as a log ratio, about 15 %) a wallpaper's shape may be from the
+/// screen's before "Set as wallpaper" asks which part to show.
+const CROP_ASK: f32 = 0.14;
 
 /// Store key saying a wallpaper's file was saved because it was favorited.
 fn kept_key(id: &str) -> String {
@@ -1322,6 +1328,9 @@ impl App {
     }
 
     fn close_preview(self: &Rc<Self>) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_crop_open(false);
+        }
         self.stop_motion();
         let generation = {
             let mut st = self.state.borrow_mut();
@@ -1401,24 +1410,83 @@ impl App {
         if self.state.borrow().view == setups_view::VIEW {
             return self.setup_apply();
         }
-        let (item, unsplash_key) = {
-            let mut st = self.state.borrow_mut();
+        let item = {
+            let st = self.state.borrow();
             if st.applying {
                 return;
             }
             let Some(item) = st.preview.clone() else { return };
+            item
+        };
+        // a wallpaper shaped unlike the screen: the person chooses the part to show
+        let app = self.clone();
+        spawn_local(async move {
+            let screen = app.spawn_io(async { Ok(plasma::screen_shape().await) }).await.ok().flatten();
+            let still_open = app.state.borrow().preview.as_ref().is_some_and(|p| p.id == item.id);
+            if !still_open {
+                return;
+            }
+            match screen.zip(app.shape_of_item(&item)) {
+                Some((screen, shape)) if (shape / screen).ln().abs() > CROP_ASK => {
+                    app.state.borrow_mut().crop_screen = screen;
+                    if let Some(ui) = app.ui.upgrade() {
+                        ui.set_crop_shape(shape);
+                        ui.set_crop_screen(screen);
+                        ui.set_crop_at(0.5);
+                        ui.set_crop_whole(false);
+                        ui.set_crop_open(true);
+                    }
+                }
+                _ => app.apply_item(item, plasma::Framing::Fill),
+            }
+        });
+    }
+
+    /// A wallpaper's height ÷ width, as far as it is known.
+    fn shape_of_item(&self, item: &Item) -> Option<f32> {
+        let st = self.state.borrow();
+        // the list's copy may have learned its shape from the thumbnail since
+        let item = st.find_item(&item.id).unwrap_or_else(|| item.clone());
+        if item.width > 0 && item.height > 0 {
+            Some(item.height as f32 / item.width as f32)
+        } else {
+            (item.shape > 0.0).then_some(item.shape)
+        }
+    }
+
+    /// The crop pop-up was answered: show the whole wallpaper, or the chosen part.
+    fn crop_apply(self: &Rc<Self>, whole: bool, at: f32) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_crop_open(false);
+        }
+        let (item, screen) = {
+            let st = self.state.borrow();
+            let Some(item) = st.preview.clone() else { return };
+            (item, st.crop_screen)
+        };
+        let framing = if whole { plasma::Framing::Whole } else { plasma::Framing::Crop { at, screen } };
+        self.apply_item(item, framing);
+    }
+
+    fn apply_item(self: &Rc<Self>, item: Item, framing: plasma::Framing) {
+        let unsplash_key = {
+            let mut st = self.state.borrow_mut();
+            if st.applying {
+                return;
+            }
             st.applying = true;
-            (item, st.config.key(SourceKind::Unsplash))
+            st.config.key(SourceKind::Unsplash)
         };
         if let Some(ui) = self.ui.upgrade() {
             ui.set_applying(true);
         }
-        self.set_status("Setting wallpaper…");
+        let cutting = matches!(framing, plasma::Framing::Crop { .. }) && item.is_animated();
+        self.set_status(if cutting { "Setting wallpaper — cutting the chosen part out of the video takes a moment…" } else { "Setting wallpaper…" });
 
         let io = self.io.clone();
         let job_item = item.clone();
         let fut = self.spawn_io(async move {
-            autochange::download_and_apply(&io.http, &io.paths, &job_item, unsplash_key).await
+            autochange::download_and_apply(&io.http, &io.paths, &job_item, unsplash_key, framing).await
         });
         let app = self.clone();
         spawn_local(async move {
@@ -1887,6 +1955,7 @@ fn main() -> Result<()> {
             prints_generation: 0,
             duplicates: 0,
             applying: false,
+            crop_screen: 0.0,
             downloading: false,
             config_before: config.clone(),
             config,
@@ -1950,6 +2019,7 @@ fn main() -> Result<()> {
     });
     on!(on_toggle_favorite, |a, id| a.toggle_favorite(&id));
     on!(on_apply_preview, |a| a.apply_preview());
+    on!(on_crop_apply, |a, whole, at| a.crop_apply(whole, at));
     on!(on_download_preview, |a| a.download_preview());
     on!(on_open_in_browser, |a| a.open_in_browser());
     on!(on_close_preview, |a| a.close_preview());

@@ -91,7 +91,52 @@ pub async fn motion_frames(src: &str) -> Result<Vec<SharedPixelBuffer<Rgb8Pixel>
     if frames.is_empty() {
         anyhow::bail!("no frames could be read: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(frames)
+    Ok(trim_bars(frames))
+}
+
+/// The part of the frames that is picture, not black: (x, y, width, height).
+/// `None` when nothing but black was found.
+fn content_box(frames: &[SharedPixelBuffer<Rgb8Pixel>]) -> Option<(u32, u32, u32, u32)> {
+    const DARK: u8 = 28;
+    let first = frames.first()?;
+    let (w, h) = (first.width() as usize, first.height() as usize);
+    let (mut left, mut top, mut right, mut bottom) = (w, h, 0usize, 0usize);
+    // a dozen frames spread over the clip say enough
+    for frame in frames.iter().step_by((frames.len() / 12).max(1)) {
+        if frame.width() as usize != w || frame.height() as usize != h {
+            return None;
+        }
+        for (y, row) in frame.as_bytes().chunks_exact(w * 3).enumerate() {
+            let lit = |x: usize| row[x * 3..x * 3 + 3].iter().any(|&c| c > DARK);
+            let Some(first_lit) = (0..w).find(|&x| lit(x)) else { continue };
+            let last_lit = (0..w).rfind(|&x| lit(x)).unwrap_or(first_lit);
+            (left, right) = (left.min(first_lit), right.max(last_lit + 1));
+            (top, bottom) = (top.min(y), bottom.max(y + 1));
+        }
+    }
+    (right > left && bottom > top).then(|| (left as u32, top as u32, (right - left) as u32, (bottom - top) as u32))
+}
+
+/// Cut away black bars that are part of the file itself (a phone wallpaper some
+/// sites serve inside a wide video). Thin dark edges are left alone.
+fn trim_bars(frames: Vec<SharedPixelBuffer<Rgb8Pixel>>) -> Vec<SharedPixelBuffer<Rgb8Pixel>> {
+    let Some((x, y, w, h)) = content_box(&frames) else { return frames };
+    let (fw, fh) = (frames[0].width(), frames[0].height());
+    let real_bars = w * 100 < fw * 96 || h * 100 < fh * 96;
+    if !real_bars || w < 16 || h < 16 {
+        return frames;
+    }
+    frames
+        .iter()
+        .map(|frame| {
+            let mut cut = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
+            let rows = frame.as_bytes().chunks_exact(fw as usize * 3).skip(y as usize);
+            for (to, from) in cut.make_mut_bytes().chunks_exact_mut(w as usize * 3).zip(rows) {
+                to.copy_from_slice(&from[x as usize * 3..(x + w) as usize * 3]);
+            }
+            cut
+        })
+        .collect()
 }
 
 /// Split a stream of binary PPM pictures ("P6 <width> <height> 255" + RGB bytes).
@@ -132,6 +177,27 @@ fn ppm_header(data: &[u8]) -> Option<(u32, u32, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baked_in_black_bars_are_cut_away() {
+        // 80×20, picture only in the middle 30 columns
+        let frame = |shade: u8| {
+            let mut f = SharedPixelBuffer::<Rgb8Pixel>::new(80, 20);
+            for (i, px) in f.make_mut_bytes().chunks_exact_mut(3).enumerate() {
+                let x = i % 80;
+                px.fill(if (25..55).contains(&x) { shade } else { 6 });
+            }
+            f
+        };
+        let cut = trim_bars(vec![frame(200), frame(90)]);
+        assert_eq!((cut.len(), cut[0].width(), cut[0].height()), (2, 30, 20));
+        assert!(cut[1].as_bytes().iter().all(|&c| c == 90));
+        // no bars, or nothing but black: left as it is
+        let mut full = SharedPixelBuffer::<Rgb8Pixel>::new(40, 20);
+        full.make_mut_bytes().fill(120);
+        assert_eq!(trim_bars(vec![full])[0].width(), 40);
+        assert_eq!(trim_bars(vec![SharedPixelBuffer::<Rgb8Pixel>::new(40, 20)])[0].width(), 40);
+    }
 
     fn picture(w: u32, h: u32, f: impl Fn(f32, f32) -> u8) -> SharedPixelBuffer<Rgb8Pixel> {
         let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);

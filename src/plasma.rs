@@ -10,11 +10,70 @@ use anyhow::{Context, Result, bail};
 /// (`XDG_*_HOME` sandboxes don't isolate Plasma — it is one desktop per session.)
 pub const DRY_RUN_ENV: &str = "FREEPAPER_DRY_RUN";
 
+/// How a wallpaper whose shape differs from the screen's is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Framing {
+    /// fills the screen; Plasma cuts the middle out
+    #[default]
+    Fill,
+    /// the whole picture, with the rest of the screen filled in around it
+    Whole,
+    /// fills the screen with a part the person chose: `at` is how far along the
+    /// spare direction the part sits (0 = top or left, 1 = bottom or right),
+    /// `screen` the screen's height ÷ width
+    Crop { at: f32, screen: f32 },
+}
+
+impl Framing {
+    /// Plasma's fill mode number (the same for pictures and the video plugin).
+    fn fill_mode(self) -> u8 {
+        if self == Framing::Whole { 1 } else { 2 }
+    }
+}
+
 async fn evaluate(script: String) -> Result<String> {
     if std::env::var_os(DRY_RUN_ENV).is_some() {
         eprintln!("[dry run] not sent to Plasma:\n{script}");
         return Ok(String::new());
     }
+    send(script).await
+}
+
+/// "2560x1440,2880x1800" → height ÷ width of the biggest screen.
+pub fn parse_screens(text: &str) -> Option<f32> {
+    text.split(',')
+        .filter_map(|s| {
+            let (w, h) = s.trim().split_once('x')?;
+            let (w, h): (f32, f32) = (w.parse().ok()?, h.parse().ok()?);
+            (w > 0.0 && h > 0.0).then_some((w, h))
+        })
+        .max_by(|a, b| (a.0 * a.1).total_cmp(&(b.0 * b.1)))
+        .map(|(w, h)| h / w)
+}
+
+/// The shape of the biggest screen (height ÷ width). Only reads, so it runs in a dry run too.
+pub async fn screen_shape() -> Option<f32> {
+    let script = "print(desktops().map(d => { const g = screenGeometry(d.screen); return g.width + 'x' + g.height; }).join(','))";
+    parse_screens(&send(script.to_string()).await.ok()?)
+}
+
+/// The biggest screen-shaped box inside a `w`×`h` picture, slid `at` (0–1) along
+/// the direction with room to spare: (x, y, width, height), all even numbers.
+pub fn crop_box(w: u32, h: u32, screen: f32, at: f32) -> (u32, u32, u32, u32) {
+    let even = |n: f32| (n.round() as u32) & !1;
+    let at = at.clamp(0.0, 1.0);
+    if h as f32 / w.max(1) as f32 > screen {
+        let ch = even(w as f32 * screen).clamp(2, h.max(2));
+        let spare = h.saturating_sub(ch);
+        (0, even(spare as f32 * at).min(spare), w & !1, ch)
+    } else {
+        let cw = even(h as f32 / screen.max(0.01)).clamp(2, w.max(2));
+        let spare = w.saturating_sub(cw);
+        (even(spare as f32 * at).min(spare), 0, cw, h & !1)
+    }
+}
+
+async fn send(script: String) -> Result<String> {
     let conn = zbus::Connection::session().await.context("connecting to session D-Bus")?;
     let reply = conn
         .call_method(
@@ -30,7 +89,7 @@ async fn evaluate(script: String) -> Result<String> {
 }
 
 /// The Plasma script that sets `path` as the image wallpaper on every desktop/monitor.
-pub fn image_script(path: &Path) -> String {
+pub fn image_script(path: &Path, framing: Framing) -> String {
     let uri = format!("file://{}", path.display());
     // JSON string encoding is valid JS string syntax, so the path can't break the script.
     let uri = serde_json::to_string(&uri).expect("string serialises");
@@ -40,7 +99,11 @@ for (const d of desktops()) {{
     d.wallpaperPlugin = "org.kde.image";
     d.currentConfigGroup = ["Wallpaper", "org.kde.image", "General"];
     d.writeConfig("Image", uri);
-}}"#
+    d.writeConfig("FillMode", {fill});{blur}
+}}"#,
+        fill = framing.fill_mode(),
+        // the whole picture: its own blurred copy fills the rest, not a flat colour
+        blur = if framing == Framing::Whole { "\n    d.writeConfig(\"Blur\", true);" } else { "" },
     )
 }
 
@@ -57,7 +120,7 @@ pub fn video_plugin_installed() -> bool {
 }
 
 /// The Plasma script that plays `path` as a looping video wallpaper on every desktop.
-pub fn video_script(path: &Path) -> String {
+pub fn video_script(path: &Path, framing: Framing) -> String {
     let uri = format!("file://{}", path.display());
     // The plugin stores its playlist as a JSON string.
     let list = serde_json::json!([{ "filename": uri, "enabled": true }]).to_string();
@@ -69,7 +132,9 @@ for (const d of desktops()) {{
     d.currentConfigGroup = ["Wallpaper", "{VIDEO_PLUGIN}", "General"];
     d.writeConfig("VideoUrls", videos);
     d.writeConfig("MuteMode", 5); // 5 = always muted: a wallpaper shouldn't make sound
-}}"#
+    d.writeConfig("FillMode", {fill});
+}}"#,
+        fill = framing.fill_mode(),
     )
 }
 
@@ -119,43 +184,140 @@ async fn gif_to_mp4(gif: &Path) -> Result<PathBuf> {
             return Ok(mp4);
         }
     }
-    let tmp = gif.with_extension("gif.tmp.mp4");
+    encode(gif, &filters, &mp4).await?;
+    Ok(mp4)
+}
+
+/// Write `input` through ffmpeg's picture `filters` to the mp4 `out` (no sound).
+async fn encode(input: &Path, filters: &str, out: &Path) -> Result<()> {
+    let tmp = out.with_extension("tmp.mp4");
     // Formats the graphics chip can decode, best first; ffmpeg's own default for
     // .mp4 can be old MPEG-4, which plays on the CPU only. `None` = that default.
     let mut last_error = String::new();
     for codec in [Some("libx264"), Some("libopenh264"), Some("libvpx-vp9"), None] {
         let mut cmd = tokio::process::Command::new("ffmpeg");
-        cmd.args(["-y", "-loglevel", "error", "-i"]).arg(gif);
+        cmd.args(["-y", "-loglevel", "error", "-i"]).arg(input);
         if let Some(codec) = codec {
             cmd.args(["-c:v", codec]);
         }
-        cmd.args(["-movflags", "+faststart", "-pix_fmt", "yuv420p", "-vf", &filters]).arg(&tmp);
-        let out = cmd.output().await.context("running ffmpeg (needed to use a GIF as a wallpaper)")?;
-        if out.status.success() {
+        cmd.args(["-an", "-movflags", "+faststart", "-pix_fmt", "yuv420p", "-vf", filters]).arg(&tmp);
+        let done = cmd.output().await.context("running ffmpeg (needed to convert or crop a GIF or video)")?;
+        if done.status.success() {
             last_error.clear();
             break;
         }
-        last_error = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        last_error = String::from_utf8_lossy(&done.stderr).trim().to_string();
     }
     if !last_error.is_empty() {
         let _ = tokio::fs::remove_file(&tmp).await;
-        bail!("ffmpeg couldn't convert the GIF: {last_error}");
+        bail!("ffmpeg couldn't convert the file: {last_error}");
     }
-    tokio::fs::rename(&tmp, &mp4).await?;
-    Ok(mp4)
+    tokio::fs::rename(&tmp, out).await?;
+    Ok(())
+}
+
+/// The last "crop=w:h:x:y" ffmpeg's cropdetect printed: the part of the frame
+/// that is not black bars.
+pub fn parse_cropdetect(log: &str) -> Option<(u32, u32, u32, u32)> {
+    let found = log.rsplit("crop=").next().filter(|_| log.contains("crop="))?;
+    let mut n = found.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).map(|p| p.parse::<u32>().ok());
+    let (w, h, x, y) = (n.next()??, n.next()??, n.next()??, n.next()??);
+    (w >= 16 && h >= 16).then_some((x, y, w, h))
+}
+
+/// The picture inside a GIF or video, without black bars a site baked into it: (x, y, width, height).
+async fn video_content(file: &Path) -> Result<(u32, u32, u32, u32)> {
+    let probe = tokio::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x"])
+        .arg(file)
+        .output()
+        .await
+        .context("running ffprobe")?;
+    let text = String::from_utf8_lossy(&probe.stdout);
+    let (w, h) = text.trim().lines().next().and_then(|l| l.split_once('x')).context("couldn't read the file's size")?;
+    let (w, h): (u32, u32) = (w.trim().parse()?, h.trim().parse()?);
+    let detect = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "info", "-nostdin", "-t", "4", "-i"])
+        .arg(file)
+        .args(["-vf", "cropdetect=24:2:0", "-an", "-f", "null", "-"])
+        .output()
+        .await;
+    let bars = detect.ok().and_then(|o| parse_cropdetect(&String::from_utf8_lossy(&o.stderr)));
+    Ok(match bars {
+        // only real bars: a dark edge of a few pixels is part of the picture
+        Some((x, y, cw, ch)) if cw <= w && ch <= h && (cw * 100 < w * 96 || ch * 100 < h * 96) => (x, y, cw, ch),
+        _ => (0, 0, w, h),
+    })
+}
+
+/// Cut the chosen screen-shaped part out of `path` into `crops` (emptied of older
+/// cut-outs first: only the one on the desktop is needed). Returns the new file.
+async fn crop_file(path: &Path, at: f32, screen: f32, crops: &Path) -> Result<PathBuf> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("wallpaper");
+    let name = format!("{stem}-{:03}-{:04}", (at.clamp(0.0, 1.0) * 100.0).round() as u32, (screen * 1000.0).round() as u32);
+    let animated = crate::model::is_animated_ext(&ext);
+    let out = crops.join(format!("{name}.{}", if animated { "mp4" } else if ext == "png" { "png" } else { "jpg" }));
+    tokio::fs::create_dir_all(crops).await?;
+    if let Ok(mut old) = tokio::fs::read_dir(crops).await {
+        while let Ok(Some(entry)) = old.next_entry().await {
+            if entry.path() != out {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
+    if tokio::fs::try_exists(&out).await.unwrap_or(false) {
+        return Ok(out);
+    }
+    if animated {
+        let (cx, cy, cw, ch) = video_content(path).await?;
+        let (x, y, w, h) = crop_box(cw, ch, screen, at);
+        let mut filters = format!("crop={w}:{h}:{}:{}", cx + x, cy + y);
+        if ext == "gif" {
+            filters = format!("{filters},{}", gif_filters(frame_rate(path).await));
+        }
+        encode(path, &filters, &out).await?;
+        return Ok(out);
+    }
+    let (from, to) = (path.to_path_buf(), out.clone());
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let img = image::open(&from).with_context(|| format!("this kind of picture can't be cropped ({})", from.display()))?;
+        let (x, y, w, h) = crop_box(img.width(), img.height(), screen, at);
+        let part = img.crop_imm(x, y, w, h);
+        if to.extension().is_some_and(|e| e == "png") {
+            part.save(&to)?;
+        } else {
+            let file = std::io::BufWriter::new(std::fs::File::create(&to)?);
+            part.to_rgb8().write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(file, 95))?;
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(out)
 }
 
 /// Set a picture, GIF or video file as the wallpaper on all screens.
 pub async fn apply(path: &Path) -> Result<()> {
+    apply_framed(path, Framing::Fill, Path::new("")).await
+}
+
+/// The same, shown the way the person chose. A chosen part is cut out into `crops`.
+pub async fn apply_framed(path: &Path, framing: Framing, crops: &Path) -> Result<()> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
-    if !crate::model::is_animated_ext(ext) {
-        return evaluate(image_script(path)).await.map(|_| ());
-    }
-    if !video_plugin_installed() {
+    let animated = crate::model::is_animated_ext(ext);
+    if animated && !video_plugin_installed() {
         bail!("animated wallpapers need the “{VIDEO_PLUGIN_NAME}” Plasma plugin — see Settings");
     }
+    if let Framing::Crop { at, screen } = framing {
+        let part = crop_file(path, at, screen, crops).await?;
+        let script = if animated { video_script(&part, framing) } else { image_script(&part, framing) };
+        return evaluate(script).await.map(|_| ());
+    }
+    if !animated {
+        return evaluate(image_script(path, framing)).await.map(|_| ());
+    }
     let video = if ext.eq_ignore_ascii_case("gif") { gif_to_mp4(path).await? } else { path.to_path_buf() };
-    evaluate(video_script(&video)).await.map(|_| ())
+    evaluate(video_script(&video, framing)).await.map(|_| ())
 }
 
 #[cfg(test)]
@@ -171,8 +333,29 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_part_is_screen_shaped_and_inside_the_picture() {
+        // a phone picture on a 16:10 screen: full width, a band chosen by height
+        assert_eq!(crop_box(1080, 1920, 0.625, 0.0), (0, 0, 1080, 674));
+        assert_eq!(crop_box(1080, 1920, 0.625, 1.0), (0, 1246, 1080, 674));
+        assert_eq!(crop_box(1080, 1920, 0.625, 0.5), (0, 622, 1080, 674));
+        // a very wide picture: full height, a part chosen sideways
+        assert_eq!(crop_box(3440, 1440, 0.625, 1.0), (1136, 0, 2304, 1440));
+        // already the screen's shape: all of it, whatever was chosen
+        assert_eq!(crop_box(1920, 1200, 0.625, 0.7), (0, 0, 1920, 1200));
+        assert_eq!(crop_box(304, 540, 0.625, 2.0).1 + 190, 540);
+
+        assert_eq!(parse_screens("2560x1440,2880x1800"), Some(0.625));
+        assert_eq!(parse_screens("1920x1080"), Some(0.5625));
+        assert_eq!(parse_screens(""), None);
+        let log = "[Parsed_cropdetect_0 @ 0x1] x1:328 crop=300:540:330:0\n[Parsed_cropdetect_0 @ 0x1] t:1 crop=304:540:328:0\nframe= 60";
+        assert_eq!(parse_cropdetect(log), Some((328, 0, 304, 540)));
+        assert_eq!(parse_cropdetect("no bars here"), None);
+    }
+
+    #[test]
     fn video_script_embeds_playlist_json() {
-        let s = video_script(Path::new("/home/u/a \"b\".mp4"));
+        let s = video_script(Path::new("/home/u/a \"b\".mp4"), Framing::Fill);
+        assert!(s.contains(r#"d.writeConfig("FillMode", 2);"#), "{s}");
         assert!(s.contains(r#"d.writeConfig("MuteMode", 5);"#), "{s}");
         assert!(s.contains(VIDEO_PLUGIN));
         // a JSON list, encoded once more as a JS string literal
@@ -181,7 +364,10 @@ mod tests {
 
     #[test]
     fn script_escapes_path() {
-        let s = image_script(Path::new("/home/u/Pictures/a \"b\".jpg"));
+        let s = image_script(Path::new("/home/u/Pictures/a \"b\".jpg"), Framing::Fill);
+        assert!(s.contains(r#"d.writeConfig("FillMode", 2);"#) && !s.contains("Blur"), "{s}");
+        let whole = image_script(Path::new("/a.jpg"), Framing::Whole);
+        assert!(whole.contains(r#"d.writeConfig("FillMode", 1);"#) && whole.contains(r#"d.writeConfig("Blur", true);"#), "{whole}");
         assert!(s.contains(r#"const uri = "file:///home/u/Pictures/a \"b\".jpg";"#), "{s}");
         assert!(s.contains("org.kde.image"));
     }
@@ -189,6 +375,44 @@ mod tests {
 
 #[cfg(test)]
 mod live_tests {
+    /// Makes a wide test video with a phone-shaped picture between black bars
+    /// (what DesktopHut serves), cuts a screen-shaped part out of it, and does
+    /// the same for a tall still. Needs ffmpeg; touches nothing outside a temp folder.
+    #[tokio::test]
+    #[ignore = "runs ffmpeg"]
+    async fn live_crop() {
+        let dir = std::env::temp_dir().join(format!("freepaper-crop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mp4");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=304x540:rate=24:duration=2"])
+            .args(["-vf", "pad=960:540:328:0:black", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert_eq!(super::video_content(&clip).await.unwrap(), (328, 0, 304, 540));
+        let crops = dir.join(".crops");
+        let part = super::crop_file(&clip, 0.5, 0.625, &crops).await.unwrap();
+        // the part is the picture's full width and screen-shaped: the bars are gone
+        let size = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x"])
+            .arg(&part)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), "304x190");
+
+        let still = dir.join("tall.png");
+        image::RgbImage::from_pixel(300, 600, image::Rgb([200, 30, 30])).save(&still).unwrap();
+        let cut = super::crop_file(&still, 1.0, 0.625, &crops).await.unwrap();
+        assert_eq!(image::image_dimensions(&cut).unwrap(), (300, 188));
+        // only the newest cut-out is kept
+        assert_eq!(std::fs::read_dir(&crops).unwrap().count(), 1);
+        println!("screen shape: {:?}", super::screen_shape().await);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Talks to the running plasmashell with a read-only script.
     /// Run with: cargo test -- --ignored
     #[tokio::test]
