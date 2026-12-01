@@ -10,7 +10,6 @@ pub mod live;
 pub mod local;
 pub mod pexels;
 pub mod pixabay;
-pub mod reddit;
 pub mod sites;
 pub mod unsplash;
 pub mod videos;
@@ -29,7 +28,6 @@ pub enum SourceKind {
     Unsplash,
     Pexels,
     Pixabay,
-    Reddit,
     WallpapersCraft,
     Bing,
     Giphy,
@@ -57,16 +55,14 @@ pub enum SourceKind {
 pub enum Auth {
     None,
     ApiKey,
-    RedditLogin,
 }
 
 impl SourceKind {
-    pub const ALL: [SourceKind; 23] = [
+    pub const ALL: [SourceKind; 22] = [
         SourceKind::Wallhaven,
         SourceKind::Unsplash,
         SourceKind::Pexels,
         SourceKind::Pixabay,
-        SourceKind::Reddit,
         SourceKind::WallpapersCraft,
         SourceKind::Bing,
         SourceKind::Giphy,
@@ -94,7 +90,6 @@ impl SourceKind {
             SourceKind::Unsplash => "unsplash",
             SourceKind::Pexels => "pexels",
             SourceKind::Pixabay => "pixabay",
-            SourceKind::Reddit => "reddit",
             SourceKind::WallpapersCraft => "wallpaperscraft",
             SourceKind::Bing => "bing",
             SourceKind::Giphy => "giphy",
@@ -127,7 +122,6 @@ impl SourceKind {
             SourceKind::Unsplash => "Unsplash",
             SourceKind::Pexels => "Pexels",
             SourceKind::Pixabay => "Pixabay",
-            SourceKind::Reddit => "Reddit",
             SourceKind::WallpapersCraft => "WallpapersCraft",
             SourceKind::Bing => "Bing daily",
             SourceKind::Giphy => "Giphy",
@@ -155,7 +149,6 @@ impl SourceKind {
             SourceKind::Unsplash => "High-quality free photography. Needs a free API key (Access Key).",
             SourceKind::Pexels => "Free stock photos. Needs a free API key.",
             SourceKind::Pixabay => "Free photos and illustrations (max 1280px via the free API). Needs a free API key.",
-            SourceKind::Reddit => "Latest posts from subreddits you choose, using your own Reddit login.",
             SourceKind::WallpapersCraft => "Wallpapers pre-sized to your resolution. Single-tag search. No key needed.",
             SourceKind::Bing => "Bing's photo of the day for the last ~2 weeks. Ignores search text.",
             SourceKind::WallHere => "Large searchable library. Pictures are up to 1600 px wide (the original needs the site's own download page). No key needed.",
@@ -184,7 +177,6 @@ impl SourceKind {
             SourceKind::Unsplash | SourceKind::Pexels | SourceKind::Pixabay | SourceKind::Giphy | SourceKind::Tenor => {
                 Auth::ApiKey
             }
-            SourceKind::Reddit => Auth::RedditLogin,
             _ => Auth::None,
         }
     }
@@ -198,7 +190,6 @@ impl SourceKind {
     pub fn nsfw_note(self) -> &'static str {
         match self {
             SourceKind::Wallhaven => "NSFW: needs your free Wallhaven API key (wallhaven.cc → Settings → Account → API Key).",
-            SourceKind::Reddit => "NSFW: shows NSFW posts only if your Reddit account allows them.",
             SourceKind::Custom => "Not filtered — what you see depends on the addresses you add.",
             SourceKind::Pixabay => "NSFW: switching it on turns off Pixabay's safe search (adult-flagged pictures and videos can appear). No extra key needed.",
             SourceKind::WallHere => "NSFW: switching it on turns off WallHere's own NSFW filter. No key needed.",
@@ -216,7 +207,6 @@ impl SourceKind {
             SourceKind::Unsplash => "https://unsplash.com/oauth/applications",
             SourceKind::Pexels => "https://www.pexels.com/api/",
             SourceKind::Pixabay => "https://pixabay.com/api/docs/",
-            SourceKind::Reddit => "https://www.reddit.com/prefs/apps",
             SourceKind::Giphy => "https://developers.giphy.com/dashboard/",
             SourceKind::Tenor => "https://developers.google.com/tenor/guides/quickstart",
             _ => "",
@@ -319,7 +309,7 @@ pub struct Query {
     pub categories: [bool; 3],
     pub min_resolution: Option<String>,
     pub page: u32,
-    /// Source-specific paging state: Wallhaven's random seed, Reddit's `after`.
+    /// Source-specific paging state: Wallhaven's random seed, a listing page's address.
     pub cursor: Option<String>,
     /// The user opted in to NSFW results (18+) in Settings.
     pub nsfw: bool,
@@ -363,7 +353,6 @@ impl Page {
 #[derive(Clone, Default)]
 pub struct Creds {
     pub key: Option<String>,
-    pub reddit: Option<reddit::Session>,
     pub custom: Vec<custom::CustomSource>,
 }
 
@@ -395,10 +384,6 @@ pub async fn search(kind: SourceKind, http: &reqwest::Client, creds: &Creds, q: 
             SourceKind::Unsplash => unsplash::search(http, key()?, q).await,
             SourceKind::Pexels => pexels::search(http, key()?, q).await,
             SourceKind::Pixabay => pixabay::search(http, key()?, q).await,
-            SourceKind::Reddit => {
-                let session = creds.reddit.as_ref().context("not logged in — log in under Settings")?;
-                reddit::search(http, session, q).await
-            }
             SourceKind::WallpapersCraft => wallpaperscraft::search(http, q).await,
             SourceKind::Local => local::search(q).await,
             SourceKind::Safebooru => fandom::safebooru(http, q).await,

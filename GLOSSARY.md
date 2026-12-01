@@ -5,7 +5,7 @@ A desktop app that gathers wallpapers from many places, lets a person collect th
 ## Language
 
 **Source**:
-Anywhere wallpapers come from, whether a searchable library, a daily photo feed, or a person's own Reddit subscriptions.
+Anywhere wallpapers come from, whether a searchable library, a daily photo feed, or a site the person added themselves.
 _Avoid_: Site, website, provider
 
 **Own source**:

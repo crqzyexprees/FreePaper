@@ -27,7 +27,6 @@ Written in Rust with [Slint](https://slint.dev) (GPU-rendered via Skia). Network
   | Unsplash | free API key |
   | Pexels | free API key |
   | Pixabay | free API key (free tier: max 1280 px) |
-  | Reddit | your own Reddit login (see below) |
   | Wallsflow | nothing (live wallpapers; search by one category; personal use only) |
   | Giphy | free API key (GIFs) |
   | Tenor | free Google Cloud API key (GIFs) |
@@ -44,8 +43,9 @@ Written in Rust with [Slint](https://slint.dev) (GPU-rendered via Skia). Network
 - **Hover peek:** rest the pointer on a wallpaper to see it bigger. The sharp image spreads in from the centre like a water drop once it has loaded.
 - **⟳ Refresh** reloads the results. Favorites, Downloads and History can be sorted by New, Old, Hot (most often applied), Best (highest resolution), Random, or By source.
 - **Preview:** shows the thumbnail instantly, then cross-fades to the full image. Press Enter to set it as the wallpaper, F to favorite it, D to download it, Esc to close.
-- **NSFW is off by default.** Turn it on in ⚙ Settings → Advanced. It affects Wallhaven (with your own API key), Reddit (if your account allows it) and Pixabay (turns its safe search off), and loosens the content filter on Giphy and Tenor; the other sources are always safe-for-work.
+- **NSFW is off by default.** Turn it on in ⚙ Settings → Advanced. It affects Wallhaven (with your own API key) and Pixabay (turns its safe search off), and loosens the content filter on Giphy and Tenor; the other sources are always safe-for-work.
 - **My setups** (KDE Plasma): save your whole desktop as it is — colours, icons, cursors, panels, widgets and wallpaper — under a name, see it with a screenshot, and bring it back later. Applying one first saves what you have as “Previous desktop”. FreePaper only saves your own working desktop; it never installs anyone else's dotfiles.
+- **Keys stay hidden:** once an API key is saved, Settings only shows that there is one (Replace / Remove) — the key itself is never displayed.
 - **Cache limit:** thumbnails and previews stay under a size you pick in Settings (500 MB by default); the ones you looked at longest ago go first.
 - **Favorites are kept:** favoriting a wallpaper also saves its file, once, so it never has to be fetched again. Removing the Favorite deletes that file again, unless you downloaded it yourself, have set it as wallpaper, or keep it in a Collection.
 - **Download** wallpapers to `~/Pictures/FreePaper/`, with Favorites, Downloads and History tabs.
@@ -65,16 +65,6 @@ chmod +x FreePaper-x86_64.AppImage
 ```
 
 Requires KDE Plasma 6.
-
-## Reddit setup (per person, per device)
-
-FreePaper uses your own Reddit account through OAuth. It never sees your password, and it does not need Reddit Premium.
-
-1. At <https://www.reddit.com/prefs/apps>, create an app of type **installed app**. Set its redirect URI to `http://127.0.0.1:65010/callback`.
-2. In FreePaper, open **⚙ Settings → Advanced → Reddit**, paste the app's client ID, and choose your subreddits.
-3. Click **Log in with Reddit** and approve in your browser.
-
-Note: Reddit may manually review new app registrations, so step 1 can take a few days.
 
 ## Build from source
 
@@ -97,7 +87,7 @@ The AppImage runs on distros with the same or newer glibc as the build machine. 
 
 | What | Where |
 |---|---|
-| Settings, API keys, Reddit token (mode 0600) | `~/.config/FreePaper/config.json` |
+| Settings, API keys (mode 0600) | `~/.config/FreePaper/config.json` |
 | Favorites, history, downloads index | `~/.local/share/FreePaper/FreePaper.db` |
 | Thumbnail and preview cache (safe to delete) | `~/.cache/FreePaper/` |
 | Downloaded / applied wallpapers | `~/Pictures/FreePaper/` |

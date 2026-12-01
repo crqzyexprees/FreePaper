@@ -1,6 +1,6 @@
-//! Per-device settings: which sources are on, API keys, Reddit login, auto-change.
+//! Per-device settings: which sources are on, API keys, auto-change.
 //! Stored at ~/.config/FreePaper/config.json with 0600 permissions, since it
-//! holds API keys and a Reddit refresh token.
+//! holds API keys.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -11,9 +11,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::sources::custom::CustomSource;
-use crate::sources::{Auth, Creds, SourceKind, reddit};
+use crate::sources::{Auth, Creds, SourceKind};
 
-pub const DEFAULT_SUBREDDITS: &str = "wallpaper, wallpapers, WidescreenWallpaper, ImaginaryLandscapes";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Config {
@@ -23,8 +22,6 @@ pub struct Config {
     /// Source id → API key.
     #[serde(default)]
     pub keys: BTreeMap<String, String>,
-    #[serde(default)]
-    pub reddit: RedditConfig,
     #[serde(default)]
     pub auto: AutoConfig,
     /// Opt-in to NSFW results where a site supports it (18+).
@@ -48,28 +45,6 @@ pub struct Config {
     /// Websites and APIs the person added themselves.
     #[serde(default)]
     pub custom_sources: Vec<CustomSource>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RedditConfig {
-    #[serde(default)]
-    pub client_id: String,
-    #[serde(default = "default_subreddits")]
-    pub subreddits: String,
-    #[serde(default)]
-    pub refresh_token: Option<String>,
-    #[serde(default)]
-    pub username: Option<String>,
-}
-
-fn default_subreddits() -> String {
-    DEFAULT_SUBREDDITS.into()
-}
-
-impl Default for RedditConfig {
-    fn default() -> Self {
-        RedditConfig { client_id: String::new(), subreddits: default_subreddits(), refresh_token: None, username: None }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -179,21 +154,7 @@ impl Config {
             Auth::None if kind == SourceKind::Custom => !self.custom_sources.is_empty(),
             Auth::None => true,
             Auth::ApiKey => self.key(kind).is_some(),
-            Auth::RedditLogin => self.reddit_logged_in(),
         }
-    }
-
-    pub fn reddit_logged_in(&self) -> bool {
-        !self.reddit.client_id.trim().is_empty() && self.reddit.refresh_token.is_some()
-    }
-
-    pub fn reddit_session(&self) -> Option<reddit::Session> {
-        let token = self.reddit.refresh_token.clone()?;
-        let client_id = self.reddit.client_id.trim().to_string();
-        if client_id.is_empty() {
-            return None;
-        }
-        Some(reddit::Session::new(client_id, token, reddit::parse_subreddits(&self.reddit.subreddits)))
     }
 
     /// Sources that are switched on and have credentials, in display order.
@@ -201,10 +162,9 @@ impl Config {
         SourceKind::ALL.into_iter().filter(|&k| self.is_enabled(k) && self.is_ready(k)).collect()
     }
 
-    pub fn creds(&self, kind: SourceKind, reddit: Option<&reddit::Session>) -> Creds {
+    pub fn creds(&self, kind: SourceKind) -> Creds {
         Creds {
             key: self.key(kind),
-            reddit: if kind == SourceKind::Reddit { reddit.cloned() } else { None },
             custom: if kind == SourceKind::Custom { self.custom_sources.clone() } else { Vec::new() },
         }
     }
@@ -223,7 +183,6 @@ mod tests {
         c.keys.insert("pexels".into(), "  k  ".into());
         assert_eq!(c.key(SourceKind::Pexels).as_deref(), Some("k"));
         assert!(c.active_sources().contains(&SourceKind::Pexels));
-        assert!(!c.active_sources().contains(&SourceKind::Reddit));
     }
 
     #[test]
@@ -246,8 +205,8 @@ mod tests {
 
     #[test]
     fn old_config_without_new_fields_loads() {
-        let c = Config::parse(r#"{"keys":{"pexels":"x"}}"#).unwrap();
-        assert_eq!(c.reddit.subreddits, DEFAULT_SUBREDDITS);
+        // a "reddit" block written by an older version is simply ignored
+        let c = Config::parse(r#"{"keys":{"pexels":"x"},"reddit":{"client_id":"abc","subreddits":"wallpapers"}}"#).unwrap();
         assert_eq!(c.auto.interval_minutes, 60);
         assert_eq!(c.theme, "rustic"); // existing installs keep the look they had
         assert_eq!(Config::default().theme, ""); // new installs get to choose

@@ -43,7 +43,7 @@ use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 
 use config::{Config, Pool};
 use model::{Item, url_ext};
-use sources::{Auth, MIN_RESOLUTIONS, Page, Query, Sorting, SourceKind, parse_resolution, reddit};
+use sources::{Auth, MIN_RESOLUTIONS, Page, Query, Sorting, SourceKind, parse_resolution};
 
 slint::include_modules!();
 
@@ -190,10 +190,9 @@ struct State {
     config: Config,
     /// Config as it was when Settings opened, to see what changed on close.
     config_before: Config,
-    reddit: Option<reddit::Session>,
     /// Source ComboBox index → source (None = all selected sites).
     source_choices: Vec<Option<SourceKind>>,
-    /// Settings card index → source (Reddit has its own card).
+    /// Settings card index → source.
     settings_rows: Vec<SourceKind>,
 }
 
@@ -317,7 +316,7 @@ fn source_row(kind: SourceKind, cfg: &Config) -> SourceRow {
         needs_key: kind.auth() == Auth::ApiKey,
         key_optional: kind.key_optional(),
         nsfw_note: kind.nsfw_note().into(),
-        key: cfg.keys.get(kind.id()).cloned().unwrap_or_default().into(),
+        has_key: cfg.key(kind).is_some(),
         status: match (enabled, ready) {
             (false, _) => "Off",
             (true, true) if kind.key_optional() && cfg.key(kind).is_some() => "● Ready · key added",
@@ -682,7 +681,7 @@ impl App {
                     q.page = c.page;
                     q.cursor = c.cursor.clone();
                     q.videos = c.videos;
-                    jobs.push((idx, c.kind, q, st.config.creds(c.kind, st.reddit.as_ref())));
+                    jobs.push((idx, c.kind, q, st.config.creds(c.kind)));
                 }
             }
             (jobs, st.browse.generation, served)
@@ -1596,46 +1595,20 @@ impl App {
         let rows: Vec<SourceRow> = {
             let mut st = self.state.borrow_mut();
             st.config_before = st.config.clone();
-            st.settings_rows = SourceKind::listed().into_iter().filter(|&k| k != SourceKind::Reddit).collect();
+            st.settings_rows = SourceKind::listed();
             st.settings_rows.iter().map(|&k| source_row(k, &st.config)).collect()
         };
         self.settings_model.set_vec(rows);
         {
             let st = self.state.borrow();
             let cfg = &st.config;
-            ui.set_reddit_client_id(cfg.reddit.client_id.as_str().into());
-            ui.set_reddit_subreddits(cfg.reddit.subreddits.as_str().into());
             ui.set_show_nsfw(cfg.show_nsfw);
             ui.set_start_in_tray(cfg.start_in_tray);
             ui.set_tray_available(st.tray_available);
         }
         ui.set_video_plugin_ok(plasma::video_plugin_installed());
         ui.set_settings_advanced(false);
-        self.sync_reddit_ui();
         ui.set_settings_open(true);
-    }
-
-    fn sync_reddit_ui(&self) {
-        let Some(ui) = self.ui.upgrade() else { return };
-        let st = self.state.borrow();
-        let cfg = &st.config;
-        let user = cfg.reddit.username.clone().filter(|_| cfg.reddit_logged_in());
-        ui.set_reddit_enabled(cfg.is_enabled(SourceKind::Reddit));
-        ui.set_reddit_user(match (&user, cfg.reddit_logged_in()) {
-            (Some(u), _) if !u.is_empty() => u.as_str().into(),
-            (_, true) => "(logged in)".into(),
-            _ => "".into(),
-        });
-        ui.set_reddit_status(
-            match (cfg.is_enabled(SourceKind::Reddit), cfg.reddit_logged_in(), &user) {
-                (false, _, _) => "Off".to_string(),
-                (true, true, Some(u)) if !u.is_empty() => format!("● Logged in as u/{u}"),
-                (true, true, _) => "● Logged in".to_string(),
-                (true, false, _) if cfg.reddit.client_id.trim().is_empty() => "Needs setup".to_string(),
-                (true, false, _) => "Not logged in".to_string(),
-            }
-            .into(),
-        );
     }
 
     fn update_settings_row(&self, i: usize) {
@@ -1666,6 +1639,7 @@ impl App {
             let fresh = source_row(kind, &st.config);
             row.status = fresh.status;
             row.ready = fresh.ready;
+            row.has_key = fresh.has_key;
             self.settings_model.set_row_data(i, row);
         }
     }
@@ -1695,56 +1669,6 @@ impl App {
         }
     }
 
-    fn reddit_login(self: &Rc<Self>) {
-        let client_id = self.state.borrow().config.reddit.client_id.trim().to_string();
-        if client_id.is_empty() {
-            return;
-        }
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_reddit_busy(true);
-            ui.set_reddit_status("Approve FreePaper in your browser…".into());
-        }
-        let io = self.io.clone();
-        let fut = self.spawn_io(async move { reddit::login(&io.http, &client_id).await });
-        let app = self.clone();
-        spawn_local(async move {
-            let result = fut.await;
-            if let Some(ui) = app.ui.upgrade() {
-                ui.set_reddit_busy(false);
-            }
-            match result {
-                Ok(login) => {
-                    {
-                        let mut st = app.state.borrow_mut();
-                        st.config.reddit.refresh_token = Some(login.refresh_token);
-                        st.config.reddit.username = Some(login.username);
-                        st.config.enabled.insert(SourceKind::Reddit.id().into(), true);
-                        st.reddit = st.config.reddit_session();
-                    }
-                    app.save_config(); // keep the login even if the app is closed without "Done"
-                    app.sync_reddit_ui();
-                }
-                Err(e) => {
-                    app.sync_reddit_ui();
-                    if let Some(ui) = app.ui.upgrade() {
-                        ui.set_reddit_status(format!("Login failed: {e:#}").into());
-                    }
-                }
-            }
-        });
-    }
-
-    fn reddit_logout(&self) {
-        {
-            let mut st = self.state.borrow_mut();
-            st.config.reddit.refresh_token = None;
-            st.config.reddit.username = None;
-            st.reddit = None;
-        }
-        self.save_config();
-        self.sync_reddit_ui();
-    }
-
     fn close_settings(self: &Rc<Self>) {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_settings_open(false);
@@ -1755,10 +1679,8 @@ impl App {
             let sources_changed = before.enabled != now.enabled
                 || before.keys != now.keys
                 || before.custom_sources != now.custom_sources
-                || before.reddit != now.reddit
                 || before.show_nsfw != now.show_nsfw;
             let changed = before != now;
-            st.reddit = st.config.reddit_session();
             st.config_before = st.config.clone();
             (changed, sources_changed)
         };
@@ -1961,7 +1883,6 @@ fn main() -> Result<()> {
             duplicates: 0,
             applying: false,
             downloading: false,
-            reddit: config.reddit_session(),
             config_before: config.clone(),
             config,
             source_choices: Vec::new(),
@@ -2032,36 +1953,6 @@ fn main() -> Result<()> {
     on!(on_source_toggled, |a, i, on| a.source_toggled(i as usize, on));
     on!(on_source_key_edited, |a, i, key| a.source_key_edited(i as usize, &key));
     on!(on_source_get_key, |a, i| a.source_get_key(i as usize));
-    on!(on_reddit_toggled, |a, on| {
-        a.state.borrow_mut().config.enabled.insert(SourceKind::Reddit.id().into(), on);
-        a.sync_reddit_ui();
-    });
-    on!(on_reddit_client_id_edited, |a, text| {
-        {
-            let mut st = a.state.borrow_mut();
-            let new = text.trim().to_string();
-            if new != st.config.reddit.client_id {
-                // A login belongs to one app; changing the app means logging in again.
-                st.config.reddit.client_id = new;
-                st.config.reddit.refresh_token = None;
-                st.config.reddit.username = None;
-            }
-        }
-        if let Some(ui) = a.ui.upgrade() {
-            ui.set_reddit_client_id(text);
-        }
-        a.sync_reddit_ui();
-    });
-    on!(on_reddit_subreddits_edited, |a, text| {
-        a.state.borrow_mut().config.reddit.subreddits = text.to_string();
-    });
-    on!(on_reddit_create_app, |a| {
-        if let Err(e) = open_url("https://www.reddit.com/prefs/apps") {
-            a.set_status(format!("Couldn't open browser: {e}"));
-        }
-    });
-    on!(on_reddit_login, |a| a.reddit_login());
-    on!(on_reddit_logout, |a| a.reddit_logout());
     library::wire(&ui, &app);
     packs_view::wire(&ui, &app);
     setups_view::wire(&ui, &app);

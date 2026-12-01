@@ -26,7 +26,8 @@ export struct SourceRow {
     about: string,
     enabled: bool,
     needs-key: bool,
-    key: string,
+    // a key is saved; the key itself never reaches the screen
+    has-key: bool,
     status: string,
     ready: bool,
     key-optional: bool,
@@ -506,6 +507,8 @@ component Card inherits Rectangle {
 
 component SourceCard inherits Card {
     in property <SourceRow> source;
+    // the key field is open because the person is typing a key in now
+    property <bool> editing: false;
     callback toggled(bool);
     callback key-edited(string);
     callback get-key();
@@ -556,7 +559,25 @@ component SourceCard inherits Card {
             }
         }
 
-        if root.source.needs-key || root.source.key-optional: HorizontalLayout {
+        // A saved key is never shown, not even as dots: only that there is one.
+        if (root.source.needs-key || root.source.key-optional) && root.source.has-key && !root.editing: HorizontalLayout {
+            spacing: 8px;
+            Text {
+                horizontal-stretch: 1;
+                text: "🔒 API key saved — hidden";
+                color: Theme.text-soft;
+                vertical-alignment: center;
+            }
+            PaperButton {
+                text: "Replace";
+                clicked => { root.editing = true; }
+            }
+            PaperButton {
+                text: "Remove";
+                clicked => { root.key-edited(""); }
+            }
+        }
+        if (root.source.needs-key || root.source.key-optional) && (!root.source.has-key || root.editing): HorizontalLayout {
             spacing: 8px;
             LineEdit {
                 horizontal-stretch: 1;
@@ -564,8 +585,10 @@ component SourceCard inherits Card {
                 placeholder-text: root.source.key-optional
                     ? "Optional " + root.source.name + " API key — unlocks NSFW results"
                     : "Paste your " + root.source.name + " API key";
-                text: root.source.key;
-                edited(text) => { root.key-edited(text); }
+                edited(text) => {
+                    root.editing = true;
+                    root.key-edited(text);
+                }
             }
             PaperButton {
                 text: root.source.key-optional ? "Get your key ↗" : "Get a free key ↗";
@@ -787,12 +810,6 @@ export component AppWindow inherits Window {
     // settings overlay
     in property <bool> settings-open;
     in property <[SourceRow]> source-rows;
-    in property <string> reddit-client-id;
-    in property <string> reddit-subreddits;
-    in property <string> reddit-user;
-    in property <string> reddit-status;
-    in property <bool> reddit-enabled;
-    in property <bool> reddit-busy;
     in-out property <bool> settings-advanced;
     in property <bool> has-dark-pair;
     in property <bool> video-plugin-ok;
@@ -845,12 +862,6 @@ export component AppWindow inherits Window {
     callback source-toggled(int, bool);
     callback source-key-edited(int, string);
     callback source-get-key(int);
-    callback reddit-toggled(bool);
-    callback reddit-client-id-edited(string);
-    callback reddit-subreddits-edited(string);
-    callback reddit-create-app();
-    callback reddit-login();
-    callback reddit-logout();
     callback open-library();
     callback library-pick(int, int); // view, collection id
     // Packs (view 5): desktop styling from the store
@@ -1785,93 +1796,6 @@ export component AppWindow inherits Window {
                             get-key => { root.source-get-key(i); }
                         }
 
-                        // Reddit: per-device login with the person's own account.
-                        Card {
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
-
-                                HorizontalLayout {
-                                    spacing: 12px;
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: 3px;
-                                        HorizontalLayout {
-                                            spacing: 10px;
-                                            alignment: start;
-                                            Text {
-                                                text: "Reddit";
-                                                font-family: Theme.heading-font;
-                                                font-size: 15px;
-                                                font-weight: 700;
-                                                color: Theme.text;
-                                            }
-                                            Text {
-                                                text: root.reddit-status;
-                                                font-size: 12px;
-                                                vertical-alignment: center;
-                                                color: !root.reddit-enabled ? Theme.muted : root.reddit-user != "" ? Theme.ok : Theme.accent;
-                                            }
-                                        }
-                                        Note {
-                                            text: "Latest posts from subreddits you choose, using your own Reddit account. Free — no Reddit Premium needed.";
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        PaperSwitch {
-                                            checked: root.reddit-enabled;
-                                            toggled(on) => { root.reddit-toggled(on); }
-                                        }
-                                    }
-                                }
-
-                                Text {
-                                    text: "NSFW: shows NSFW posts only if your Reddit account allows them.";
-                                    font-size: 11px;
-                                    color: Theme.muted;
-                                    wrap: word-wrap;
-                                }
-                                Note {
-                                    text: "One-time setup on this device: create a Reddit app of type “installed app” with redirect URI  http://127.0.0.1:65010/callback , paste its client ID here, then log in. Your password goes only to Reddit.";
-                                }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    LineEdit {
-                                        horizontal-stretch: 1;
-                                        placeholder-text: "Reddit app client ID";
-                                        text: root.reddit-client-id;
-                                        edited(text) => { root.reddit-client-id-edited(text); }
-                                    }
-                                    PaperButton {
-                                        text: "Create app ↗";
-                                        clicked => { root.reddit-create-app(); }
-                                    }
-                                }
-                                LineEdit {
-                                    placeholder-text: "Subreddits, comma-separated";
-                                    text: root.reddit-subreddits;
-                                    edited(text) => { root.reddit-subreddits-edited(text); }
-                                }
-                                HorizontalLayout {
-                                    alignment: end;
-                                    PaperButton {
-                                        text: root.reddit-busy ? "Waiting for browser…" : root.reddit-user == "" ? "Log in with Reddit" : "Log out";
-                                        primary: root.reddit-user == "";
-                                        enabled: !root.reddit-busy && root.reddit-client-id != "";
-                                        clicked => {
-                                            if (root.reddit-user == "") {
-                                                root.reddit-login();
-                                            } else {
-                                                root.reddit-logout();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-
                         Rectangle { height: 4px; }
                         DashedRule { }
                         SectionTitle { text: "My sources"; }
@@ -1972,7 +1896,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 Note {
-                                    text: "Off by default. Wallhaven (with your own API key), Reddit (if your account allows it), Pixabay (safe search off) and WallHere have NSFW results; Giphy and Tenor loosen their filter. Every other built-in source is always safe-for-work.";
+                                    text: "Off by default. Wallhaven (with your own API key), Pixabay (safe search off) and WallHere have NSFW results; Giphy and Tenor loosen their filter. Every other built-in source is always safe-for-work.";
                                 }
                             }
                         }
