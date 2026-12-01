@@ -14,6 +14,7 @@
 #![allow(non_snake_case)] // the crate is named "FreePaper"
 
 mod autochange;
+mod cache;
 mod config;
 mod custom_view;
 mod imaging;
@@ -1449,6 +1450,19 @@ impl App {
 
     // ---- favorites ----
 
+    /// Keep the cache under its limit, in the background: the files used longest
+    /// ago go first. Run at startup and when the limit is changed.
+    fn trim_cache(&self) {
+        let (io, limit_mb) = (self.io.clone(), self.state.borrow().config.cache_limit_mb);
+        let limit_mb = if limit_mb == 0 { cache::DEFAULT_LIMIT_MB } else { limit_mb };
+        self.io.rt.spawn_blocking(move || {
+            let (deleted, freed) = cache::trim(&[&io.paths.thumbs, &io.paths.previews], limit_mb * 1024 * 1024);
+            if deleted > 0 {
+                eprintln!("cache: removed {deleted} old files ({} MB) to stay under {limit_mb} MB", freed / (1024 * 1024));
+            }
+        });
+    }
+
     /// A Favorite is kept on disk: save its file to the wallpapers folder unless
     /// it is already there (or is being saved, or is the person's own file).
     async fn keep_favorite(self: Rc<Self>, item: Item, quiet: bool) {
@@ -1879,6 +1893,7 @@ fn main() -> Result<()> {
     apply_theme(&ui, if first_launch { theme::simple_for(ui.get_system_dark()) } else { &config.theme });
     let collections_model = Rc::new(VecModel::<CollectionRow>::default());
     ui.set_media_index(config.browse_kind.min(2) as i32);
+    ui.set_cache_index(cache::LIMITS_MB.iter().position(|&mb| mb == config.cache_limit_mb).unwrap_or(1) as i32);
     ui.set_columns_index(match config.columns {
         0 => 0,
         n => n.clamp(2, 6) as i32 - 1,
@@ -1981,6 +1996,14 @@ fn main() -> Result<()> {
             a.save_config();
         }
     });
+    on!(on_cache_changed, |a| {
+        if let Some(ui) = a.ui.upgrade() {
+            let mb = cache::LIMITS_MB.get(ui.get_cache_index() as usize).copied().unwrap_or(cache::DEFAULT_LIMIT_MB);
+            a.state.borrow_mut().config.cache_limit_mb = mb;
+            a.save_config();
+            a.trim_cache();
+        }
+    });
     on!(on_theme_selected, |a| {
         if let Some(ui) = a.ui.upgrade() {
             let id = theme::THEMES.get(ui.get_theme_index() as usize).map_or(theme::DEFAULT, |t| t.id);
@@ -2048,6 +2071,7 @@ fn main() -> Result<()> {
     app.refresh_library();
     app.adopt_downloads();
     app.keep_all_favorites();
+    app.trim_cache();
     // Dev aid: FREEPAPER_BENCH=<words> benchmarks a search for those words ("1" = the home feed).
     if let Some(words) = std::env::var("FREEPAPER_BENCH").ok().filter(|w| w != "1") {
         ui.set_query_text(words.into());

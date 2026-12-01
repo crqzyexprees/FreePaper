@@ -46,6 +46,7 @@ Written in Rust with [Slint](https://slint.dev) (GPU-rendered via Skia). Network
 - **Preview:** shows the thumbnail instantly, then cross-fades to the full image. Press Enter to set it as the wallpaper, F to favorite it, D to download it, Esc to close.
 - **NSFW is off by default.** Turn it on in ⚙ Settings → Advanced. It affects Wallhaven (with your own API key), Reddit (if your account allows it) and Pixabay (turns its safe search off), and loosens the content filter on Giphy and Tenor; the other sources are always safe-for-work.
 - **My setups** (KDE Plasma): save your whole desktop as it is — colours, icons, cursors, panels, widgets and wallpaper — under a name, see it with a screenshot, and bring it back later. Applying one first saves what you have as “Previous desktop”. FreePaper only saves your own working desktop; it never installs anyone else's dotfiles.
+- **Cache limit:** thumbnails and previews stay under a size you pick in Settings (500 MB by default); the ones you looked at longest ago go first.
 - **Favorites are kept:** favoriting a wallpaper also saves its file, once, so it never has to be fetched again. Removing the Favorite deletes that file again, unless you downloaded it yourself, have set it as wallpaper, or keep it in a Collection.
 - **Download** wallpapers to `~/Pictures/FreePaper/`, with Favorites, Downloads and History tabs.
 - **Library:** one button drops down your Favorites, Downloads, History and **Collections** (named groups you hand-pick with “＋ Collection”, or fill with pictures, GIFs and videos from your own disk).

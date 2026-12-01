@@ -25,6 +25,7 @@ pub async fn download(
     mut progress: impl FnMut(f32),
 ) -> Result<()> {
     if tokio::fs::try_exists(dest).await.unwrap_or(false) {
+        crate::cache::touch(dest); // in use: among the last the cache limit deletes
         progress(1.0);
         return Ok(());
     }
@@ -71,6 +72,7 @@ pub async fn download(
 /// Asks the server for just that range and stops reading if it sends more anyway.
 pub async fn download_start(http: &reqwest::Client, url: &str, dest: &Path, max: usize) -> Result<()> {
     if tokio::fs::try_exists(dest).await.unwrap_or(false) {
+        crate::cache::touch(dest);
         return Ok(());
     }
     let mut resp = http

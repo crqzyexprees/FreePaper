@@ -736,6 +736,9 @@ export component AppWindow inherits Window {
     in-out property <int> local-sort-index: 0;
     // 0 = fit to width, otherwise index + 1 columns
     in-out property <int> columns-index: 0;
+    // cache limit: index into 250 MB / 500 MB / 1 GB / 2 GB
+    in-out property <int> cache-index: 1;
+    callback cache-changed();
 
     // grid layout, shared with the code that places the tiles
     out property <int> grid-cols: grid.cols;
@@ -1653,6 +1656,32 @@ export component AppWindow inherits Window {
                                 model: ["Auto", "2", "3", "4", "5", "6"];
                                 current-index <=> root.columns-index;
                                 selected => { root.columns-changed(); }
+                            }
+                        }
+                    }
+
+                    Card {
+                        HorizontalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 3px;
+                                Text {
+                                    text: "Space for thumbnails and previews";
+                                    color: Theme.text;
+                                }
+                                Text {
+                                    text: "When it is full, the pictures you looked at longest ago are removed. Downloads and Favorites are never touched.";
+                                    color: Theme.text-soft;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            ComboBox {
+                                model: ["250 MB", "500 MB", "1 GB", "2 GB"];
+                                current-index <=> root.cache-index;
+                                selected => { root.cache-changed(); }
                             }
                         }
                     }

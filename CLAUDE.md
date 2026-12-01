@@ -46,6 +46,7 @@ Rust + Slint (chosen over Python for responsiveness).
 - `src/plasma.rs` — apply wallpaper via D-Bus; `src/store.rs` — SQLite favorites/history/downloads (`~/.local/share/FreePaper/FreePaper.db`)
 - Favorites are kept on disk: favoriting saves the file to the wallpapers folder and lists it in Downloads (`App::keep_favorite`; skipped if already downloaded, being saved (`saving`), or the person's own file; Unsplash is pinged), and `keep_all_favorites` catches up at startup. Removing a Favorite deletes that file again (`drop_favorite_file`) only if favoriting saved it (store state `favorite.kept.<id>`), it was never applied and is in no Collection (`Store::in_use`), and it sits in the wallpapers folder. The same picture from two Sources is two Favorites and two files (decided 2026-11-30)
 - Files put into the wallpapers folder by hand are adopted into Downloads (`library::new_folder_files`; on startup, when Downloads opens, and before a Downloads Rotation step)
+- Cache limit: `src/cache.rs` `trim` keeps thumbs + previews under `config.cache_limit_mb` (Settings: 250 MB / 500 MB default / 1 GB / 2 GB) at startup and when the setting changes, deleting least-recently-used files first (`net::download*` touch a cached file's mtime on reuse) down to 80 % of the limit; `local-*`/`file-*` stills of the person's own files are never deleted
 - Disk: thumbs/previews cache in `~/.cache/FreePaper/`, downloaded/applied wallpapers in `~/Pictures/FreePaper/`
 
 ## Sites deliberately not added

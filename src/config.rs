@@ -30,6 +30,9 @@ pub struct Config {
     /// Opt-in to NSFW results where a site supports it (18+).
     #[serde(default)]
     pub show_nsfw: bool,
+    /// How much the thumbnail and preview cache may hold, in MB; 0 = the default.
+    #[serde(default)]
+    pub cache_limit_mb: u64,
     /// The Browse kind last used: 0 Pictures, 1 Animated, 2 Everything.
     #[serde(default)]
     pub browse_kind: u32,
