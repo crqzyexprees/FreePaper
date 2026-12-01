@@ -4,7 +4,10 @@
 //!
 //! FreePaper never fetches a Setup from anywhere: it only records what is already
 //! working on this machine, and restoring one only points the desktop back at
-//! pieces that are still installed. KDE Plasma only.
+//! pieces that are still installed. A Setup can be exported to a file and
+//! imported from one the person chooses; an imported Setup is marked (`imported`)
+//! and applying it needs their say-so, since its panel layout was written by
+//! someone else. KDE Plasma only.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,6 +22,11 @@ use crate::plasma::DRY_RUN_ENV;
 /// The auto-saved Setup holding the desktop as it was before the last apply.
 pub const PREVIOUS: &str = "previous";
 /// Plasma's panels, widgets and wallpaper live in these two config files.
+/// A Setup's description inside its folder (and inside an exported file).
+pub const SETUP_JSON: &str = "setup.json";
+/// The wallpaper picture travels in an exported file under this name (plus its extension).
+const WALLPAPER_STEM: &str = "wallpaper";
+const WALLPAPER_EXTS: [&str; 10] = ["jpg", "jpeg", "png", "webp", "avif", "jxl", "gif", "mp4", "webm", "mkv"];
 const LAYOUT_FILES: [&str; 2] = ["plasma-org.kde.plasma.desktop-appletsrc", "plasmashellrc"];
 /// Font settings in `kdeglobals`: (group, key).
 const FONT_KEYS: [(&str, &str); 6] = [
@@ -57,6 +65,9 @@ pub struct Setup {
     /// the panels-and-widgets files were saved with it
     #[serde(default)]
     pub has_layout: bool,
+    /// came from a file rather than from this desktop
+    #[serde(default)]
+    pub imported: bool,
 }
 
 impl Setup {
@@ -207,9 +218,10 @@ pub async fn capture(root: &Path, id: &str, name: &str, clear_for_shot: bool) ->
         wallpaper,
         fonts,
         has_layout,
+        imported: false,
     };
     screenshot(&dir, clear_for_shot).await;
-    tokio::fs::write(dir.join("setup.json"), serde_json::to_vec_pretty(&setup)?).await?;
+    tokio::fs::write(dir.join(SETUP_JSON), serde_json::to_vec_pretty(&setup)?).await?;
     Ok(setup)
 }
 
@@ -219,7 +231,7 @@ pub fn list(root: &Path) -> Vec<Setup> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| std::fs::read(e.path().join("setup.json")).ok())
+        .filter_map(|e| std::fs::read(e.path().join(SETUP_JSON)).ok())
         .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
         .collect();
     all.sort_by_key(|s: &Setup| std::cmp::Reverse(s.saved_at));
@@ -241,6 +253,81 @@ pub fn delete(root: &Path, id: &str) -> Result<()> {
         bail!("not a setup: {id}");
     }
     std::fs::remove_dir_all(root.join(id)).with_context(|| format!("deleting setup {id}"))
+}
+
+fn file_path(address: &str) -> &Path {
+    Path::new(address.strip_prefix("file://").unwrap_or(address))
+}
+
+/// Write a saved Setup to `out` as one file: its description, picture, panel
+/// layout and, when it is a single file, its wallpaper. Blocking.
+pub fn export(root: &Path, setup: &Setup, out: &Path, scratch: &Path) -> Result<()> {
+    if !safe_id(&setup.id) {
+        bail!("not a setup: {}", setup.id);
+    }
+    let dir = root.join(&setup.id);
+    let mut entries: Vec<(String, PathBuf)> = [SETUP_JSON, "screenshot.png", "thumb.jpg"]
+        .into_iter()
+        .chain(LAYOUT_FILES)
+        .map(|f| (f.to_string(), dir.join(f)))
+        .filter(|(_, path)| path.is_file())
+        .collect();
+    let wallpaper = file_path(&setup.wallpaper);
+    let ext = wallpaper.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if wallpaper.is_file() && WALLPAPER_EXTS.contains(&ext.as_str()) {
+        entries.push((format!("{WALLPAPER_STEM}.{ext}"), wallpaper.to_path_buf()));
+    }
+    crate::transfer::pack(out, &entries, scratch)
+}
+
+/// Take in a Setup from an unpacked export. Only the files a Setup is made of
+/// are copied, under a new id; its wallpaper goes to the wallpapers folder and
+/// the layout is pointed at it. Blocking.
+pub fn import(unpacked: &Path, root: &Path, wallpapers: &Path) -> Result<Setup> {
+    let plain = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_file());
+    let described = unpacked.join(SETUP_JSON);
+    if !plain(&described) {
+        bail!("this isn't a setup FreePaper exported");
+    }
+    let mut setup: Setup = serde_json::from_slice(&std::fs::read(&described)?).context("this isn't a setup FreePaper exported")?;
+    let id = new_id();
+    let dir = root.join(&id);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let copied = (|| -> Result<()> {
+        for file in ["screenshot.png", "thumb.jpg"].into_iter().chain(LAYOUT_FILES) {
+            if plain(&unpacked.join(file)) {
+                std::fs::copy(unpacked.join(file), dir.join(file)).with_context(|| format!("copying {file}"))?;
+            }
+        }
+        let packed = WALLPAPER_EXTS.iter().map(|ext| (unpacked.join(format!("{WALLPAPER_STEM}.{ext}")), ext)).find(|(p, _)| plain(p));
+        if let Some((from, ext)) = packed {
+            let dest = wallpapers.join(format!("setup-{id}.{ext}"));
+            std::fs::copy(&from, &dest).with_context(|| format!("saving {}", dest.display()))?;
+            let here = format!("file://{}", dest.display());
+            let layout = dir.join(LAYOUT_FILES[0]);
+            // the layout names the picture where it was on the other computer
+            if !setup.wallpaper.is_empty()
+                && let Ok(text) = std::fs::read_to_string(&layout)
+            {
+                std::fs::write(&layout, text.replace(&setup.wallpaper, &here))?;
+            }
+            setup.wallpaper = here;
+        }
+        setup.id = id.clone();
+        setup.name = setup.name.trim().chars().take(120).collect();
+        if setup.name.is_empty() {
+            setup.name = "Imported setup".to_string();
+        }
+        setup.has_layout = dir.join(LAYOUT_FILES[0]).is_file();
+        setup.imported = true;
+        std::fs::write(dir.join(SETUP_JSON), serde_json::to_vec_pretty(&setup)?)?;
+        Ok(())
+    })();
+    if let Err(e) = copied {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    Ok(setup)
 }
 
 /// Put the panels-and-widgets files back. Plasma's shell writes its own copy when
@@ -385,6 +472,39 @@ mod tests {
         assert!(delete(&root, "../s1").is_err());
         delete(&root, "s1").unwrap();
         assert_eq!(list(&root).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // a Setup goes out as one file and comes back as a new, marked one
+        let root = std::env::temp_dir().join(format!("freepaper-setups-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to, walls, scratch) = (root.join("from"), root.join("to"), root.join("walls"), root.join("scratch"));
+        for d in [&from.join("s1"), &to, &walls, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let wall = root.join("old wall.png");
+        std::fs::write(&wall, b"picture").unwrap();
+        let s = Setup {
+            id: "s1".into(),
+            name: " Glass ".into(),
+            wallpaper: format!("file://{}", wall.display()),
+            has_layout: true,
+            ..Setup::default()
+        };
+        std::fs::write(from.join("s1").join(SETUP_JSON), serde_json::to_vec(&s).unwrap()).unwrap();
+        std::fs::write(from.join("s1").join(LAYOUT_FILES[0]), format!("[Wallpaper]\nImage={}\n", s.wallpaper)).unwrap();
+        let out = root.join("glass.tar");
+        export(&from, &s, &out, &scratch).unwrap();
+        assert!(export(&from, &Setup { id: "../s1".into(), ..Setup::default() }, &out, &scratch).is_err());
+        let places = crate::transfer::Places { wallpapers: walls.clone(), thumbs: root.join("t"), scratch, setups: to.clone() };
+        let crate::transfer::Imported::Setup(got) = crate::transfer::read(&out, &places).unwrap() else { panic!("not a setup") };
+        assert!(got.imported && got.has_layout && got.id != "s1" && safe_id(&got.id));
+        assert_eq!(got.name, "Glass");
+        let new_wall = walls.join(format!("setup-{}.png", got.id));
+        assert_eq!(got.wallpaper, format!("file://{}", new_wall.display()));
+        assert_eq!(std::fs::read(&new_wall).unwrap(), b"picture");
+        let layout = std::fs::read_to_string(to.join(&got.id).join(LAYOUT_FILES[0])).unwrap();
+        assert_eq!(wallpaper_in(&layout), got.wallpaper);
+        assert_eq!(list(&to), vec![got]);
         let _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(wallpaper_in("[Containments][1][Wallpaper]\nImage=file:///a/b.jpg\nImage=x"), "file:///a/b.jpg");

@@ -872,6 +872,21 @@ export component AppWindow inherits Window {
     in property <bool> setup-busy;
     callback setup-save(string);
     callback setup-delete();
+    callback setup-export();
+    // the Setup in the Preview came from a file; applying needs the box ticked
+    in property <bool> setup-risky;
+    // Export and import (Settings → Advanced, a Collection's header, a Setup's Preview)
+    in property <bool> transfer-busy;
+    in property <string> transfer-status;
+    in-out property <bool> export-open;
+    // which Collection the pop-up exports; -1 = Favorites
+    in-out property <int> export-collection: -1;
+    in-out property <bool> export-files;
+    in-out property <bool> export-collections: true;
+    in-out property <bool> export-keys;
+    callback export-sources(bool);
+    callback export-library(int, bool, bool); // collection id or -1, with files, with Collections
+    callback import-file();
     in property <[string]> pack-kinds;
     in-out property <int> pack-kind-index: 0;
     in property <bool> pack-can-undo;
@@ -1119,6 +1134,19 @@ export component AppWindow inherits Window {
             if root.view == 4: PaperButton {
                 text: "＋ Add files";
                 clicked => { root.collection-add-files(); }
+            }
+            if root.view == 4: PaperButton {
+                text: "Export…";
+                enabled: !root.transfer-busy;
+                clicked => {
+                    root.export-collection = root.current-collection;
+                    root.export-open = true;
+                }
+            }
+            if root.view == 6: PaperButton {
+                text: "Import…";
+                enabled: !root.transfer-busy;
+                clicked => { root.import-file(); }
             }
             if root.view == 6: LineEdit {
                 width: 220px;
@@ -1481,7 +1509,7 @@ export component AppWindow inherits Window {
                     overflow: elide;
                 }
 
-                if root.view == 5 && root.pack-risky: HorizontalLayout {
+                if (root.view == 5 && root.pack-risky) || (root.view == 6 && root.setup-risky): HorizontalLayout {
                     alignment: center;
                     Rectangle {
                         width: min(root.width - 80px, 760px);
@@ -1502,19 +1530,19 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 spacing: 6px;
                                 Text {
-                                    text: "This pack can run code on your computer";
+                                    text: root.view == 6 ? "This setup came from a file" : "This pack can run code on your computer";
                                     color: Theme.text;
                                     font-size: 16px;
                                     font-weight: 700;
                                 }
                                 Text {
-                                    text: "Global themes are made by strangers and can include scripts. FreePaper does not write, check or control them. Install only from makers you trust — “Open page ↗” shows who made it and what people say.";
+                                    text: root.view == 6 ? "Its panels and widgets were laid out on another computer. Applying it replaces yours, and a widget in it can be set to run commands. FreePaper does not check that. Apply it only if it is your own or from someone you trust — what you have now is saved as “Previous desktop” first." : "Global themes are made by strangers and can include scripts. FreePaper does not write, check or control them. Install only from makers you trust — “Open page ↗” shows who made it and what people say.";
                                     color: Theme.text;
                                     font-size: 13px;
                                     wrap: word-wrap;
                                 }
                                 PaperCheck {
-                                    text: "I understand — install it anyway";
+                                    text: root.view == 6 ? "I understand — let me apply it" : "I understand — install it anyway";
                                     checked <=> root.pack-risk-ok;
                                 }
                             }
@@ -1563,6 +1591,11 @@ export component AppWindow inherits Window {
                         text: "Delete";
                         clicked => { root.setup-delete(); }
                     }
+                    if root.view == 6: PaperButton {
+                        text: "Export…";
+                        enabled: !root.transfer-busy;
+                        clicked => { root.setup-export(); }
+                    }
                     if root.view != 4 && root.view != 6: PaperButton {
                         text: "Open page ↗";
                         clicked => { root.open-in-browser(); }
@@ -1570,7 +1603,7 @@ export component AppWindow inherits Window {
                     PaperButton {
                         text: root.view == 6 ? (root.applying ? "Applying…" : "Apply this setup") : root.view == 5 ? (root.applying ? "Installing…" : "Install & apply") : root.applying ? "Applying…" : "Set as wallpaper";
                         accent: true;
-                        enabled: !root.applying && (root.view != 5 || !root.pack-risky || root.pack-risk-ok);
+                        enabled: !root.applying && (root.view != 5 || !root.pack-risky || root.pack-risk-ok) && (root.view != 6 || !root.setup-risky || root.pack-risk-ok);
                         clicked => { root.apply-preview(); }
                     }
                     PaperButton {
@@ -1877,6 +1910,95 @@ export component AppWindow inherits Window {
 
                         Rectangle { height: 4px; }
                         DashedRule { }
+                        SectionTitle { text: "Export and import"; }
+                        Note {
+                            text: "Save what you have as a file and bring it into FreePaper on another computer. Importing adds to what is already here and never removes anything.";
+                        }
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text {
+                                            text: "My sources";
+                                            color: Theme.text;
+                                            font-weight: 600;
+                                        }
+                                        PaperCheck {
+                                            text: "Include their API keys (only for your own computers)";
+                                            checked <=> root.export-keys;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        PaperButton {
+                                            text: "Export…";
+                                            enabled: !root.transfer-busy;
+                                            clicked => { root.export-sources(root.export-keys); }
+                                        }
+                                    }
+                                }
+                                DashedRule { }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text {
+                                            text: "Favorites and Collections";
+                                            color: Theme.text;
+                                            font-weight: 600;
+                                        }
+                                        Note { text: "As a small list, or with the wallpaper files. One Collection: open it and press Export there."; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        PaperButton {
+                                            text: "Export…";
+                                            enabled: !root.transfer-busy;
+                                            clicked => {
+                                                root.export-collection = -1;
+                                                root.export-open = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                DashedRule { }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text {
+                                            text: "Import";
+                                            color: Theme.text;
+                                            font-weight: 600;
+                                        }
+                                        Note { text: "Any file FreePaper exported: sources, Favorites, a Collection or a setup. A setup is exported from its own page under Library → My setups."; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        PaperButton {
+                                            text: root.transfer-busy ? "Working…" : "Import a file…";
+                                            primary: true;
+                                            enabled: !root.transfer-busy;
+                                            clicked => { root.import-file(); }
+                                        }
+                                    }
+                                }
+                                if root.transfer-status != "": Note {
+                                    text: root.transfer-status;
+                                    color: Theme.text;
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 4px; }
+                        DashedRule { }
                         SectionTitle { text: "NSFW"; }
                         Card {
                             VerticalLayout {
@@ -2163,6 +2285,46 @@ export component AppWindow inherits Window {
             PaperButton {
                 text: "Close";
                 clicked => { root.close-picker(); }
+            }
+        }
+    }
+
+    // ---- pop-up: exporting Favorites or one Collection ----
+    Dialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        open: root.export-open;
+        dismissed => { root.export-open = false; }
+
+        SectionTitle { text: root.export-collection >= 0 ? "Export this collection" : "Export Favorites"; }
+        Note { text: "Makes a file you can import into FreePaper on another computer."; }
+        if root.export-collection < 0: PaperCheck {
+            text: "Include my Collections";
+            checked <=> root.export-collections;
+        }
+        PaperCheck {
+            text: "Include the wallpaper files";
+            checked <=> root.export-files;
+        }
+        Note {
+            text: root.export-files ? "One big file holding every saved picture, GIF and video. Works without the internet." : "A small list. The other computer downloads the wallpapers again: ones a site has removed will be missing, and files of your own are not carried.";
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            PaperButton {
+                text: "Cancel";
+                clicked => { root.export-open = false; }
+            }
+            PaperButton {
+                text: "Export…";
+                primary: true;
+                clicked => {
+                    root.export-open = false;
+                    root.export-library(root.export-collection, root.export-files, root.export-collections);
+                }
             }
         }
     }

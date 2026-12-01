@@ -12,12 +12,12 @@ use crate::{App, AppWindow, ListKind, spawn_local};
 pub const VIEW: i32 = 6;
 
 impl App {
-    fn setups_root(&self) -> PathBuf {
+    pub(crate) fn setups_root(&self) -> PathBuf {
         self.io.paths.db.parent().unwrap_or(&self.io.paths.previews).join("setups")
     }
 
     /// The Setup shown in the open Preview.
-    fn preview_setup(&self) -> Option<Setup> {
+    pub(crate) fn preview_setup(&self) -> Option<Setup> {
         let id = self.state.borrow().preview.as_ref()?.id.strip_prefix("setup-")?.to_string();
         setups::list(&self.setups_root()).into_iter().find(|s| s.id == id)
     }
@@ -90,6 +90,10 @@ impl App {
     /// first as “Previous desktop”, so there is always a way back.
     pub(crate) fn setup_apply(self: &Rc<Self>) {
         let Some(setup) = self.preview_setup() else { return };
+        // a Setup from a file was laid out by someone else: the person has to say yes
+        if setup.imported && !self.ui.upgrade().is_some_and(|ui| ui.get_pack_risk_ok()) {
+            return self.set_status("Tick “I understand” first — this setup came from a file.".to_string());
+        }
         {
             let mut st = self.state.borrow_mut();
             if st.applying {

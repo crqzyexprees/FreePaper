@@ -30,6 +30,8 @@ mod packs;
 mod packs_view;
 mod setups;
 mod setups_view;
+mod transfer;
+mod transfer_view;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -1125,6 +1127,9 @@ impl App {
         ui.set_preview_favorite(favorite);
         ui.set_preview_downloaded(downloaded);
         ui.set_pack_risk_ok(false);
+        // a Setup that came from a file needs a yes before it is applied
+        let from_file = self.state.borrow().view == setups_view::VIEW && self.preview_setup().is_some_and(|s| s.imported);
+        ui.set_setup_risky(from_file);
         ui.set_preview_open(true);
 
         // Decode no larger than the window needs — less to upload, no hitch.
@@ -1956,6 +1961,7 @@ fn main() -> Result<()> {
     library::wire(&ui, &app);
     packs_view::wire(&ui, &app);
     setups_view::wire(&ui, &app);
+    transfer_view::wire(&ui, &app);
     custom_view::wire(&ui, &app);
 
     app.refresh_source_choices();

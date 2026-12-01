@@ -69,8 +69,16 @@ Everything a person has kept: Favorites, Downloads, History and Collections.
 _Avoid_: My wallpapers, saved, local
 
 **Setup**:
-A person's whole desktop as it was at one moment — colours, icons, cursors, panels, widgets and wallpaper — saved under a name so it can be looked at and brought back. A Setup is only ever made from the person's own working desktop, never fetched from elsewhere.
+A person's whole desktop as it was at one moment — colours, icons, cursors, panels, widgets and wallpaper — saved under a name so it can be looked at and brought back. A Setup is only ever made from a working desktop and never fetched from elsewhere; it can be exported to a file, and one imported from a file must be confirmed before it is applied.
 _Avoid_: Rice, dotfiles, theme, look, profile
+
+**Export**:
+A file holding the person's own sources, their Favorites and Collections, one Collection, or a Setup, made to be brought into FreePaper on another computer. A Library export is either a list or a list with the wallpaper files.
+_Avoid_: Backup, sync, share
+
+**Import**:
+Taking in an Export. It only adds to what is already there.
+_Avoid_: Restore, sync
 
 **Previous desktop**:
 The Setup saved automatically just before another Setup is applied, so there is always a way back.

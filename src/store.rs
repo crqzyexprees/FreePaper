@@ -135,6 +135,13 @@ impl Store {
         Ok(path.map(Into::into))
     }
 
+    /// Where a downloaded wallpaper's file is.
+    pub fn download_path(&self, id: &str) -> Option<std::path::PathBuf> {
+        let path: Option<String> =
+            self.conn.query_row("SELECT path FROM downloads WHERE id = ?1", params![id], |r| r.get(0)).ok();
+        path.map(Into::into)
+    }
+
     /// Whether a wallpaper has ever been applied or sits in a Collection.
     pub fn in_use(&self, id: &str) -> bool {
         let found = |sql: &str| self.conn.query_row(sql, params![id], |_| Ok(())).is_ok();
@@ -298,6 +305,8 @@ mod tests {
         let it = Item { id: "a".into(), ..Item::default() };
         s.add_download(&it, Path::new("/tmp/a.jpg")).unwrap();
         assert!(!s.in_use("a"));
+        assert_eq!(s.download_path("a"), Some("/tmp/a.jpg".into()));
+        assert_eq!(s.download_path("b"), None);
         s.add_history(&it).unwrap();
         assert!(s.in_use("a"));
         assert_eq!(s.remove_download("a").unwrap(), Some("/tmp/a.jpg".into()));

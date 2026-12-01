@@ -43,7 +43,7 @@ impl App {
     }
 
     /// The sources list changed: save it and bring every view of it up to date.
-    fn custom_changed(&self) {
+    pub(crate) fn custom_changed(&self) {
         self.sync_custom_rows();
         self.save_config();
         self.refresh_source_choices();
