@@ -19,6 +19,9 @@ pub struct Config {
     /// Source id → enabled. Missing means enabled.
     #[serde(default)]
     pub enabled: BTreeMap<String, bool>,
+    /// Built-in sources the person took off their lists.
+    #[serde(default)]
+    pub removed: std::collections::BTreeSet<String>,
     /// Source id → API key.
     #[serde(default)]
     pub keys: BTreeMap<String, String>,
@@ -144,7 +147,17 @@ impl Config {
     }
 
     pub fn is_enabled(&self, kind: SourceKind) -> bool {
-        self.enabled.get(kind.id()).copied().unwrap_or(true)
+        !self.is_removed(kind) && self.enabled.get(kind.id()).copied().unwrap_or(true)
+    }
+
+    /// The person removed this built-in source: it is on no list and never asked.
+    pub fn is_removed(&self, kind: SourceKind) -> bool {
+        self.removed.contains(kind.id())
+    }
+
+    /// Only websites can be removed — not the person's own sources or their own computer.
+    pub fn removable(kind: SourceKind) -> bool {
+        !matches!(kind, SourceKind::Custom | SourceKind::Local)
     }
 
     pub fn key(&self, kind: SourceKind) -> Option<String> {
@@ -186,6 +199,12 @@ mod tests {
         c.keys.insert("pexels".into(), "  k  ".into());
         assert_eq!(c.key(SourceKind::Pexels).as_deref(), Some("k"));
         assert!(c.active_sources().contains(&SourceKind::Pexels));
+        // a removed source is off every list until it is put back
+        c.removed.insert("wallhaven".into());
+        assert!(!c.is_enabled(SourceKind::Wallhaven) && !c.active_sources().contains(&SourceKind::Wallhaven));
+        c.removed.clear();
+        assert!(c.is_enabled(SourceKind::Wallhaven));
+        assert!(Config::removable(SourceKind::Bing) && !Config::removable(SourceKind::Custom) && !Config::removable(SourceKind::Local));
     }
 
     #[test]

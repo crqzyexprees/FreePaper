@@ -32,6 +32,8 @@ export struct SourceRow {
     ready: bool,
     key-optional: bool,
     nsfw-note: string,
+    // a built-in site the person may take off their lists
+    removable: bool,
 }
 
 // Every colour/font/texture comes from the active look, set from Rust (src/theme.rs).
@@ -512,6 +514,7 @@ component SourceCard inherits Card {
     callback toggled(bool);
     callback key-edited(string);
     callback get-key();
+    callback removed();
 
     VerticalLayout {
         padding: 14px;
@@ -552,9 +555,17 @@ component SourceCard inherits Card {
 
             VerticalLayout {
                 alignment: center;
-                PaperSwitch {
-                    checked: root.source.enabled;
-                    toggled(on) => { root.toggled(on); }
+                spacing: 8px;
+                HorizontalLayout {
+                    alignment: end;
+                    PaperSwitch {
+                        checked: root.source.enabled;
+                        toggled(on) => { root.toggled(on); }
+                    }
+                }
+                if root.source.removable: PaperButton {
+                    text: "Remove";
+                    clicked => { root.removed(); }
                 }
             }
         }
@@ -882,6 +893,9 @@ export component AppWindow inherits Window {
     callback source-toggled(int, bool);
     callback source-key-edited(int, string);
     callback source-get-key(int);
+    callback source-removed(int);
+    callback source-restored(int);
+    in property <[string]> removed-sources;
     callback open-library();
     callback library-pick(int, int); // view, collection id
     // Packs (view 5): desktop styling from the store
@@ -1837,6 +1851,29 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text {
+                                    text: "Show NSFW results (18+)";
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                PaperSwitch {
+                                    checked: root.show-nsfw;
+                                    toggled(on) => { root.nsfw-toggled(on); }
+                                }
+                            }
+                            Note {
+                                text: "Off by default. Wallhaven (with your own API key), Pixabay and WallHere have NSFW results; Giphy and Tenor loosen their filter. Every other built-in source is always safe-for-work.";
+                            }
+                        }
+                    }
+
                     HorizontalLayout {
                         alignment: start;
                         PaperButton {
@@ -1857,7 +1894,7 @@ export component AppWindow inherits Window {
 
                         SectionTitle { text: "Sources"; }
                         Note {
-                            text: "Switch on the sources you want. “All selected sources” searches every source that's on and ready. API keys are free and stay on this device.";
+                            text: "Switch on the sources you want, or remove one that doesn't work for you. “All selected sources” searches every source that's on and ready. API keys are free and stay on this device.";
                         }
 
                         for row[i] in root.source-rows: SourceCard {
@@ -1865,6 +1902,23 @@ export component AppWindow inherits Window {
                             toggled(on) => { root.source-toggled(i, on); }
                             key-edited(text) => { root.source-key-edited(i, text); }
                             get-key => { root.source-get-key(i); }
+                            removed => { root.source-removed(i); }
+                        }
+                        if root.removed-sources.length > 0: Note {
+                            text: "Removed sources are off every list and are never asked. Put one back any time:";
+                        }
+                        for name[i] in root.removed-sources: HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: name;
+                                color: Theme.text-soft;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            PaperButton {
+                                text: "Put back";
+                                clicked => { root.source-restored(i); }
+                            }
                         }
 
                         Rectangle { height: 4px; }
@@ -2031,32 +2085,6 @@ export component AppWindow inherits Window {
                                 if root.transfer-status != "": Note {
                                     text: root.transfer-status;
                                     color: Theme.text;
-                                }
-                            }
-                        }
-
-                        Rectangle { height: 4px; }
-                        DashedRule { }
-                        SectionTitle { text: "NSFW"; }
-                        Card {
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 8px;
-                                HorizontalLayout {
-                                    spacing: 12px;
-                                    Text {
-                                        text: "Show NSFW results (18+)";
-                                        color: Theme.text;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                    }
-                                    PaperSwitch {
-                                        checked: root.show-nsfw;
-                                        toggled(on) => { root.nsfw-toggled(on); }
-                                    }
-                                }
-                                Note {
-                                    text: "Off by default. Wallhaven (with your own API key), Pixabay (safe search off) and WallHere have NSFW results; Giphy and Tenor loosen their filter. Every other built-in source is always safe-for-work.";
                                 }
                             }
                         }

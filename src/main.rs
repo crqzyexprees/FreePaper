@@ -204,6 +204,8 @@ struct State {
     source_choices: Vec<Option<SourceKind>>,
     /// Settings card index → source.
     settings_rows: Vec<SourceKind>,
+    /// "Put back" row index → removed source.
+    removed_rows: Vec<SourceKind>,
 }
 
 impl State {
@@ -330,6 +332,7 @@ fn source_row(kind: SourceKind, cfg: &Config) -> SourceRow {
         needs_key: kind.auth() == Auth::ApiKey,
         key_optional: kind.key_optional(),
         nsfw_note: kind.nsfw_note().into(),
+        removable: Config::removable(kind),
         has_key: cfg.key(kind).is_some(),
         status: match (enabled, ready) {
             (false, _) => "Off",
@@ -1797,13 +1800,11 @@ impl App {
 
     fn open_settings(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let rows: Vec<SourceRow> = {
+        {
             let mut st = self.state.borrow_mut();
             st.config_before = st.config.clone();
-            st.settings_rows = SourceKind::listed();
-            st.settings_rows.iter().map(|&k| source_row(k, &st.config)).collect()
-        };
-        self.settings_model.set_vec(rows);
+        }
+        self.fill_settings_rows();
         {
             let st = self.state.borrow();
             let cfg = &st.config;
@@ -1822,6 +1823,47 @@ impl App {
         if let Some(&kind) = st.settings_rows.get(i) {
             self.settings_model.set_row_data(i, source_row(kind, &st.config));
         }
+    }
+
+    /// The source cards in Settings, and the list of removed sources under them.
+    fn fill_settings_rows(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let (rows, removed): (Vec<SourceRow>, Vec<SharedString>) = {
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
+            let (gone, shown): (Vec<SourceKind>, Vec<SourceKind>) =
+                SourceKind::listed().into_iter().partition(|&k| st.config.is_removed(k));
+            st.settings_rows = shown;
+            st.removed_rows = gone;
+            (
+                st.settings_rows.iter().map(|&k| source_row(k, &st.config)).collect(),
+                st.removed_rows.iter().map(|k| k.name().into()).collect(),
+            )
+        };
+        self.settings_model.set_vec(rows);
+        ui.set_removed_sources(ModelRc::new(VecModel::from(removed)));
+    }
+
+    /// "Remove" on a built-in source: off every list until it is put back.
+    fn source_removed(&self, i: usize) {
+        {
+            let mut st = self.state.borrow_mut();
+            let Some(&kind) = st.settings_rows.get(i) else { return };
+            if !Config::removable(kind) {
+                return;
+            }
+            st.config.removed.insert(kind.id().into());
+        }
+        self.fill_settings_rows();
+    }
+
+    fn source_restored(&self, i: usize) {
+        {
+            let mut st = self.state.borrow_mut();
+            let Some(&kind) = st.removed_rows.get(i) else { return };
+            st.config.removed.remove(kind.id());
+        }
+        self.fill_settings_rows();
     }
 
     fn source_toggled(&self, i: usize, on: bool) {
@@ -1883,6 +1925,7 @@ impl App {
             let mut st = self.state.borrow_mut();
             let (before, now) = (&st.config_before, &st.config);
             let sources_changed = before.enabled != now.enabled
+                || before.removed != now.removed
                 || before.keys != now.keys
                 || before.custom_sources != now.custom_sources
                 || before.show_nsfw != now.show_nsfw;
@@ -2096,6 +2139,7 @@ fn main() -> Result<()> {
             config,
             source_choices: Vec::new(),
             settings_rows: Vec::new(),
+            removed_rows: Vec::new(),
         }),
     });
 
@@ -2177,6 +2221,8 @@ fn main() -> Result<()> {
     on!(on_source_toggled, |a, i, on| a.source_toggled(i as usize, on));
     on!(on_source_key_edited, |a, i, key| a.source_key_edited(i as usize, &key));
     on!(on_source_get_key, |a, i| a.source_get_key(i as usize));
+    on!(on_source_removed, |a, i| a.source_removed(i.max(0) as usize));
+    on!(on_source_restored, |a, i| a.source_restored(i.max(0) as usize));
     library::wire(&ui, &app);
     packs_view::wire(&ui, &app);
     setups_view::wire(&ui, &app);
