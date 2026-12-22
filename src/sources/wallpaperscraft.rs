@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use regex::Regex;
 
-use super::{Page, Query, Sorting};
+use super::{Device, Page, Query, Sorting};
 use crate::model::Item;
 
 const BASE: &str = "https://wallpaperscraft.com";
@@ -25,8 +25,9 @@ static ITEM: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// WallpapersCraft serves every wallpaper pre-cropped to a chosen resolution.
-fn resolution(q: &Query) -> &str {
-    q.min_resolution.as_deref().unwrap_or("1920x1080")
+fn resolution(q: &Query) -> String {
+    let usual = if q.size.device == Device::Phone { "1080x1920" } else { "1920x1080" };
+    q.size.min_text().unwrap_or_else(|| usual.into())
 }
 
 pub fn listing_url(q: &Query) -> Result<reqwest::Url> {
@@ -48,7 +49,7 @@ pub fn listing_url(q: &Query) -> Result<reqwest::Url> {
             }
             _ => {}
         }
-        path.push(resolution(q));
+        path.push(&resolution(q));
         if q.page > 1 {
             path.push(&format!("page{}", q.page));
         }
@@ -60,15 +61,19 @@ pub fn parse(html: &str, page: u32) -> Page {
     let mut items = Vec::new();
     for cap in ITEM.captures_iter(html) {
         let (slug, w, h, thumb) = (&cap[1], &cap[2], &cap[3], &cap[4]);
+        let (width, height): (u32, u32) = (w.parse().unwrap_or(0), h.parse().unwrap_or(0));
+        let phone = height > width;
         items.push(Item {
-            id: format!("wallpaperscraft-{slug}"),
+            // the phone cut is a file of its own, not the wide one again
+            id: format!("wallpaperscraft-{slug}{}", if phone { "-phone" } else { "" }),
             source: "wallpaperscraft".into(),
             page_url: format!("{BASE}/wallpaper/{slug}"),
             full_url: format!("{IMAGES}/{slug}_{w}x{h}.jpg"),
-            thumb_url: thumb.to_string(),
-            preview_url: format!("{IMAGES}/{slug}_1280x720.jpg"),
-            width: w.parse().unwrap_or(0),
-            height: h.parse().unwrap_or(0),
+            // the listing's own phone thumbnail is only 168 px wide
+            thumb_url: if phone { format!("{IMAGES}/{slug}_360x640.jpg") } else { thumb.to_string() },
+            preview_url: format!("{IMAGES}/{slug}_{}.jpg", if phone { "720x1280" } else { "1280x720" }),
+            width,
+            height,
             ..Item::default()
         });
     }
@@ -77,6 +82,9 @@ pub fn parse(html: &str, page: u32) -> Page {
 }
 
 pub async fn search(http: &reqwest::Client, q: &Query) -> Result<Page> {
+    if q.size.device == Device::Tablet {
+        return Ok(Page::empty()); // the site has no tablet sizes
+    }
     {
         let mut last = LAST_REQUEST.lock().await;
         if let Some(t) = *last {
@@ -108,6 +116,9 @@ mod tests {
         );
         let q = Query { sorting: Sorting::Latest, ..Query::default() };
         assert_eq!(listing_url(&q).unwrap().as_str(), "https://wallpaperscraft.com/all/1920x1080");
+        let phone = super::super::Size { device: Device::Phone, min: None };
+        let q = Query { size: phone, ..q };
+        assert_eq!(listing_url(&q).unwrap().as_str(), "https://wallpaperscraft.com/all/1080x1920");
     }
 
     #[test]
@@ -126,5 +137,10 @@ mod tests {
         assert_eq!((it.width, it.height), (1920, 1080));
         assert!(it.thumb_url.ends_with("_300x168.jpg"));
         assert!(page.has_more);
+
+        let phone = parse(&html.replace("1920x1080", "1080x1920"), 1);
+        assert_eq!((phone.items[0].width, phone.items[0].height), (1080, 1920));
+        assert!(phone.items[0].thumb_url.ends_with("_360x640.jpg"));
+        assert_ne!(phone.items[0].id, it.id);
     }
 }

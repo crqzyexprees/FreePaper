@@ -35,6 +35,9 @@ pub struct Shown {
     pub upscale: Option<(u32, u32)>,
     /// redraw it bigger with the AI upscaler first
     pub ai: Option<Ai>,
+    /// for a copy saved for a phone or tablet: the exact size (width, height) it
+    /// comes out at, if it has the pixels or `upscale` says to enlarge it
+    pub exact: Option<(u32, u32)>,
 }
 
 /// AI upscaling the person asked for.
@@ -52,6 +55,25 @@ impl Shown {
     fn remakes(&self) -> bool {
         !self.turn.is_multiple_of(4) || self.upscale.is_some() || self.ai.is_some() || matches!(self.framing, Framing::Crop { .. })
     }
+
+    /// The size a `w`×`h` result is scaled to in the end. `None` = left as it is.
+    fn final_size(&self, w: u32, h: u32) -> Option<(u32, u32)> {
+        if let Some(exact) = self.exact {
+            return exact_size(w, h, exact, self.upscale.is_some());
+        }
+        let cover = self.framing != Framing::Whole;
+        // only the AI upscaler makes something bigger than was asked for
+        let shrink = self.ai.as_ref().and_then(|ai| ai.screen).and_then(|screen| shrunk(w, h, screen, cover));
+        shrink.or_else(|| self.upscale.and_then(|screen| upscaled(w, h, screen, cover)))
+    }
+}
+
+/// The size of a copy for a device with an `exact` screen: that size, unless
+/// the part is smaller and wasn't to be enlarged (`None` = keep its own pixels).
+pub fn exact_size(w: u32, h: u32, exact: (u32, u32), enlarge: bool) -> Option<(u32, u32)> {
+    // cutting rounds to even numbers, which can cost a pixel or two
+    let enough = w + 2 >= exact.0 && h + 2 >= exact.1;
+    ((enough || enlarge) && (w, h) != exact).then_some(exact)
 }
 
 /// The size a `w`×`h` wallpaper is enlarged to for a screen: filling it
@@ -326,8 +348,7 @@ async fn shaped_file(path: &Path, shown: &Shown, crops: &Path) -> Result<PathBuf
     let big = shown.upscale.map(|(w, h)| format!("-u{w}x{h}{}", if cover { "" } else { "f" }));
     let ai = shown.ai.as_ref().map(|ai| format!("-ai{}", crate::upscale::scale(ai.by)));
     let name = format!("{stem}-t{turn}{}{}{}", cut.unwrap_or_default(), big.unwrap_or_default(), ai.unwrap_or_default());
-    let animated = crate::model::is_animated_ext(&ext);
-    let out = crops.join(format!("{name}.{}", if animated { "mp4" } else if ext == "png" { "png" } else { "jpg" }));
+    let out = crops.join(format!("{name}.{}", made_ext(&ext)));
     tokio::fs::create_dir_all(crops).await?;
     if let Ok(mut old) = tokio::fs::read_dir(crops).await {
         while let Ok(Some(entry)) = old.next_entry().await {
@@ -344,11 +365,52 @@ async fn shaped_file(path: &Path, shown: &Shown, crops: &Path) -> Result<PathBuf
     }
     // pictures in and out of the AI upscaler pass through here
     let work = crops.join(".work");
-    let made = if animated {
-        shaped_video(path, shown, turn, part, cover, &ext, &work, &out).await
+    let made = make_shaped(path, shown, &ext, &work, &out).await;
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    made.map(|()| out)
+}
+
+/// What a remade file is: videos and GIFs become mp4, PNG stays, the rest JPEG.
+fn made_ext(ext: &str) -> &'static str {
+    if crate::model::is_animated_ext(ext) {
+        "mp4"
+    } else if ext == "png" {
+        "png"
     } else {
-        shaped_picture(path, shown, turn, part, cover, &work, &out).await
+        "jpg"
+    }
+}
+
+async fn make_shaped(path: &Path, shown: &Shown, ext: &str, work: &Path, out: &Path) -> Result<()> {
+    let turn = shown.turn % 4;
+    let part = match shown.framing {
+        Framing::Crop { at, screen } => Some((at, screen)),
+        _ => None,
     };
+    if crate::model::is_animated_ext(ext) {
+        shaped_video(path, shown, turn, part, ext, work, out).await
+    } else {
+        shaped_picture(path, shown, turn, part, work, out).await
+    }
+}
+
+/// Save a copy of `path` cut the way the person chose as `folder`/`name`.<ext>,
+/// for use elsewhere: nothing is sent to Plasma, and the cut-out on the desktop
+/// (in its own folder, see `shaped_file`) is left alone.
+pub async fn save_shaped(path: &Path, shown: &Shown, folder: &Path, name: &str) -> Result<PathBuf> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let out = folder.join(format!("{name}.{}", made_ext(&ext)));
+    if tokio::fs::try_exists(&out).await.unwrap_or(false) {
+        return Ok(out); // the very same cut was saved before
+    }
+    // made in a hidden folder first, so a half-written file never looks finished
+    let work = folder.join(".work");
+    tokio::fs::create_dir_all(&work).await?;
+    let half = work.join(format!("made.{}", made_ext(&ext)));
+    let mut made = make_shaped(path, shown, &ext, &work, &half).await;
+    if made.is_ok() {
+        made = tokio::fs::rename(&half, &out).await.map_err(Into::into);
+    }
     let _ = tokio::fs::remove_dir_all(&work).await;
     made.map(|()| out)
 }
@@ -359,7 +421,6 @@ async fn shaped_video(
     shown: &Shown,
     turn: u8,
     part: Option<(f32, f32)>,
-    cover: bool,
     ext: &str,
     work: &Path,
     out: &Path,
@@ -378,7 +439,7 @@ async fn shaped_video(
         (fw, fh) = (w, h);
     }
     let Some(ai) = &shown.ai else {
-        if let Some((w, h)) = shown.upscale.and_then(|screen| upscaled(fw, fh, screen, cover)) {
+        if let Some((w, h)) = shown.final_size(fw, fh) {
             filters.push(format!("scale={w}:{h}:flags=lanczos"));
         }
         // even sizes, and smoothing for a slow GIF
@@ -408,8 +469,7 @@ async fn shaped_video(
     let by = crate::upscale::scale(ai.by) as u32;
     let (bw, bh) = (fw * by, fh * by);
     let mut last = Vec::new();
-    let sized = ai.screen.and_then(|screen| shrunk(bw, bh, screen, cover)).or_else(|| shown.upscale.and_then(|screen| upscaled(bw, bh, screen, cover)));
-    if let Some((w, h)) = sized {
+    if let Some((w, h)) = shown.final_size(bw, bh) {
         last.push(format!("scale={w}:{h}:flags=lanczos"));
     }
     last.push(gif_filters(None));
@@ -422,7 +482,6 @@ async fn shaped_picture(
     shown: &Shown,
     turn: u8,
     part: Option<(f32, f32)>,
-    cover: bool,
     work: &Path,
     out: &Path,
 ) -> Result<()> {
@@ -435,15 +494,10 @@ async fn shaped_picture(
         }
         Ok(())
     };
-    let grow = shown.upscale;
-    let resized = move |img: image::DynamicImage, shrink: Option<(u32, u32)>| {
-        let size = shrink
-            .and_then(|screen| shrunk(img.width(), img.height(), screen, cover))
-            .or_else(|| grow.and_then(|screen| upscaled(img.width(), img.height(), screen, cover)));
-        match size {
-            Some((w, h)) => img.resize_exact(w, h, image::imageops::FilterType::Lanczos3),
-            None => img,
-        }
+    let sizing = shown.clone();
+    let resized = move |img: image::DynamicImage| match sizing.final_size(img.width(), img.height()) {
+        Some((w, h)) => img.resize_exact(w, h, image::imageops::FilterType::Lanczos3),
+        None => img,
     };
     // with AI upscaling the turned and cut picture goes to the upscaler first
     let (small, bigger) = (work.join("in.png"), work.join("out.png"));
@@ -452,6 +506,7 @@ async fn shaped_picture(
         tokio::fs::create_dir_all(work).await?;
     }
     let (from, direct) = (path.to_path_buf(), shown.ai.is_none());
+    let resize = resized.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let img = image::open(&from).with_context(|| format!("this kind of picture can't be turned or cropped ({})", from.display()))?;
         let img = match turn {
@@ -467,15 +522,15 @@ async fn shaped_picture(
             }
             None => img,
         };
-        save(if direct { resized(img, None) } else { img }, &first)
+        save(if direct { resize(img) } else { img }, &first)
     })
     .await??;
     let Some(ai) = &shown.ai else { return Ok(()) };
     crate::upscale::enlarge(&ai.engine, &small, &bigger, ai.by).await?;
-    let (to, screen) = (out.to_path_buf(), ai.screen);
+    let to = out.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let img = image::open(&bigger).context("the upscaler gave no picture back")?;
-        save(resized(img, screen), &to)
+        save(resized(img), &to)
     })
     .await??;
     Ok(())
@@ -516,6 +571,50 @@ mod tests {
         assert_eq!(parse_rate("0/0"), None);
         assert!(gif_filters(Some(7.14)).starts_with("minterpolate=fps=60:mi_mode=blend,scale="));
         assert!(gif_filters(Some(50.0)).starts_with("scale=") && gif_filters(None).starts_with("scale="));
+    }
+
+    #[test]
+    fn a_copy_is_only_enlarged_when_asked() {
+        let phone = (1080, 2400);
+        assert_eq!(exact_size(1728, 3840, phone, false), Some(phone)); // brought down
+        assert_eq!(exact_size(1080, 2400, phone, false), None); // is that size
+        assert_eq!(exact_size(1078, 2400, phone, false), Some(phone)); // rounding
+        assert_eq!(exact_size(486, 1080, phone, false), None); // too small: kept
+        assert_eq!(exact_size(486, 1080, phone, true), Some(phone));
+        // without `exact`, sizes are chosen as before
+        let desktop = Shown { upscale: Some((2560, 1600)), ..Shown::default() };
+        assert_eq!(desktop.final_size(1280, 800), Some((2560, 1600)));
+        assert_eq!(Shown::default().final_size(8000, 5000), None);
+    }
+
+    #[tokio::test]
+    async fn saving_a_copy_leaves_the_desktops_cut_out_alone() {
+        let dir = std::env::temp_dir().join(format!("freepaper-copy-{}", std::process::id()));
+        let crops = dir.join(".crops");
+        std::fs::create_dir_all(&crops).unwrap();
+        std::fs::write(crops.join("on-the-desktop.jpg"), b"x").unwrap();
+        // left half red, right half blue
+        let wide = image::RgbImage::from_fn(1600, 900, |x, _| if x < 800 { image::Rgb([200, 0, 0]) } else { image::Rgb([0, 0, 200]) });
+        let file = dir.join("wide.png");
+        wide.save(&file).unwrap();
+
+        let screen = 800.0 / 360.0;
+        let shown = |at| Shown { framing: Framing::Crop { at, screen }, exact: Some((360, 800)), ..Shown::default() };
+        let left = save_shaped(&file, &shown(0.0), &dir.join("Phone"), "a").await.unwrap();
+        let right = save_shaped(&file, &shown(1.0), &dir.join("Phone"), "b").await.unwrap();
+        assert_eq!(left, dir.join("Phone/a.png"));
+        let (l, r) = (image::open(&left).unwrap().to_rgb8(), image::open(&right).unwrap().to_rgb8());
+        assert_eq!((l.dimensions(), r.dimensions()), ((360, 800), (360, 800)));
+        assert!(l.get_pixel(180, 400)[0] > 150 && r.get_pixel(180, 400)[2] > 150);
+
+        // a small part keeps its own pixels
+        let big = Shown { framing: Framing::Crop { at: 0.5, screen }, exact: Some((1080, 2400)), ..Shown::default() };
+        let small = save_shaped(&file, &big, &dir.join("Phone"), "c").await.unwrap();
+        assert_eq!(image::image_dimensions(&small).unwrap().1, 900);
+
+        assert!(crops.join("on-the-desktop.jpg").exists());
+        assert!(!dir.join("Phone/.work").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -572,6 +671,36 @@ mod live_tests {
     /// Makes a wide test video with a phone-shaped picture between black bars
     /// (what DesktopHut serves), cuts a screen-shaped part out of it, and does
     /// the same for a tall still. Needs ffmpeg; touches nothing outside a temp folder.
+    /// A made-up wide clip saved for a phone: an mp4 of that exact size.
+    #[tokio::test]
+    #[ignore]
+    async fn live_copy_of_a_clip() {
+        use super::{Framing, Shown, save_shaped};
+        let dir = std::env::temp_dir().join(format!("freepaper-clip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mp4");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=30:duration=1"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let shown = Shown {
+            framing: Framing::Crop { at: 0.5, screen: 640.0 / 360.0 },
+            exact: Some((360, 640)),
+            ..Shown::default()
+        };
+        let copy = save_shaped(&clip, &shown, &dir.join("Phone"), "clip").await.unwrap();
+        let size = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x"])
+            .arg(&copy)
+            .output()
+            .unwrap();
+        assert_eq!(copy, dir.join("Phone/clip.mp4"));
+        assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), "360x640");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "runs ffmpeg"]
     async fn live_crop() {
@@ -580,6 +709,7 @@ mod live_tests {
             turn,
             upscale,
             ai: None,
+            exact: None,
         };
         let dir = std::env::temp_dir().join(format!("freepaper-crop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -44,14 +44,14 @@ pub async fn search(http: &reqwest::Client, key: &str, q: &Query) -> Result<Page
         ("key", key.to_string()),
         ("q", text),
         ("image_type", "photo".into()),
-        ("orientation", "horizontal".into()),
+        ("orientation", if q.size.tall() { "vertical" } else { "horizontal" }.into()),
         // off only when the person opted in to NSFW; Pixabay then also returns adult-flagged pictures
         ("safesearch", (!q.nsfw).to_string()),
         ("order", order.into()),
         ("per_page", PER_PAGE.to_string()),
         ("page", q.page.to_string()),
     ];
-    if let Some((w, h)) = q.min_resolution.as_deref().and_then(super::parse_resolution) {
+    if let Some((w, h)) = q.size.min {
         params.push(("min_width", w.to_string()));
         params.push(("min_height", h.to_string()));
     }

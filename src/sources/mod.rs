@@ -11,6 +11,7 @@ pub mod local;
 pub mod pexels;
 pub mod pixabay;
 pub mod sites;
+pub mod size;
 pub mod unsplash;
 pub mod videos;
 pub mod wallhaven;
@@ -21,6 +22,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::model::Item;
+pub use size::{Device, SIZES, Size};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SourceKind {
@@ -292,10 +294,6 @@ impl Sorting {
     }
 }
 
-/// Must match the order of the resolution ComboBox in `ui/app.slint`.
-pub const MIN_RESOLUTIONS: [Option<&str>; 4] =
-    [None, Some("1920x1080"), Some("2560x1440"), Some("3840x2160")];
-
 pub fn parse_resolution(s: &str) -> Option<(u32, u32)> {
     let (w, h) = s.split_once('x')?;
     Some((w.parse().ok()?, h.parse().ok()?))
@@ -307,7 +305,8 @@ pub struct Query {
     pub sorting: Sorting,
     /// general, anime, people (Wallhaven only)
     pub categories: [bool; 3],
-    pub min_resolution: Option<String>,
+    /// the least resolution, and a phone's or tablet's shape
+    pub size: Size,
     pub page: u32,
     /// Source-specific paging state: Wallhaven's random seed, a listing page's address.
     pub cursor: Option<String>,
@@ -326,7 +325,7 @@ impl Default for Query {
             text: String::new(),
             sorting: Sorting::default(),
             categories: [true, true, false],
-            min_resolution: None,
+            size: Size::default(),
             page: 1,
             cursor: None,
             nsfw: false,
@@ -479,6 +478,40 @@ mod live_tests {
             assert!(resp.status().is_success() && ctype.starts_with("image/"), "{kind:?} {url}: {} {ctype}", resp.status());
         }
         println!("{kind:?}: {} items, has_more={}, first={} {}x{}", page.items.len(), page.has_more, item.id, item.width, item.height);
+    }
+
+    /// What each keyless site gives for a phone and a tablet, all asked at once.
+    #[tokio::test]
+    #[ignore]
+    async fn tall_live() {
+        use SourceKind::*;
+        let http = crate::net::client().unwrap();
+        let ask = |kind: SourceKind, index: i32, text: &str| {
+            let (http, text) = (http.clone(), text.to_string());
+            tokio::spawn(async move {
+                let q = Query { text, size: Size::from_index(index), ..Query::default() };
+                (kind, q.size, search(kind, &http, &Creds::default(), &q).await)
+            })
+        };
+        let mut asked = Vec::new();
+        for index in [4, 7] {
+            for kind in [Wallhaven, WallpapersCraft, Bing, WallHere, WallpaperSafari, WallpaperCave] {
+                asked.push(ask(kind, index, "mountain"));
+            }
+            for kind in [Safebooru, Konachan, Yandere, DeviantArt] {
+                asked.push(ask(kind, index, "hatsune miku"));
+            }
+        }
+        for job in asked {
+            let (kind, size, result) = job.await.unwrap();
+            let Ok(page) = result else {
+                println!("{:<16} {:?}: {:#}", kind.name(), size.device, result.err().unwrap());
+                continue;
+            };
+            let fit: Vec<&Item> = page.items.iter().filter(|i| size.fits(i)).collect();
+            let first = fit.first().map(|i| format!("{}×{} shape {:.2} {}", i.width, i.height, i.shape, i.full_url));
+            println!("{:<16} {:?}: {} of {} fit  {}", kind.name(), size.device, fit.len(), page.items.len(), first.unwrap_or_default());
+        }
     }
 
     #[tokio::test]

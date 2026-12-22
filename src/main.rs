@@ -17,6 +17,7 @@ mod autochange;
 mod cache;
 mod config;
 mod custom_view;
+mod device;
 mod imaging;
 mod model;
 mod net;
@@ -47,7 +48,7 @@ use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 
 use config::{Config, Pool};
 use model::{Item, url_ext};
-use sources::{Auth, MIN_RESOLUTIONS, Page, Query, Sorting, SourceKind, parse_resolution};
+use sources::{Auth, Page, Query, SIZES, Size, Sorting, SourceKind};
 
 slint::include_modules!();
 
@@ -61,6 +62,10 @@ const DECODE_SLOTS: usize = 3;
 /// Stop auto-paging a source after this many pages in a row added nothing
 /// (e.g. everything filtered out by the minimum resolution).
 const MAX_EMPTY_PAGES: u32 = 3;
+/// Fewer tiles than this may not fill the window (see `App::refill`)…
+const FEW_TILES: usize = 24;
+/// …and how often one search asks for more because of that.
+const MAX_REFILLS: u32 = 3;
 /// How long the first page to arrive waits for the other sources before showing.
 const MIX_WINDOW: Duration = Duration::from_millis(900);
 /// Browsing Everything: the longest the first tiles wait for an animated source.
@@ -189,6 +194,8 @@ struct State {
     prints: Vec<(u64, String, u64)>,
     prints_generation: u64,
     duplicates: usize,
+    /// how often this search asked for more because too few tiles were left
+    refills: u32,
     applying: bool,
     /// the screen's height ÷ width when the crop pop-up was opened
     crop_screen: f32,
@@ -196,6 +203,8 @@ struct State {
     crop_shape: f32,
     /// and the screen's size, for enlarging to
     crop_size: Option<(u32, u32)>,
+    /// where the last copy for a phone or tablet went
+    copy_folder: Option<std::path::PathBuf>,
     downloading: bool,
     config: Config,
     /// Config as it was when Settings opened, to see what changed on close.
@@ -261,6 +270,13 @@ fn tile_for(item: &Item, favorite: bool) -> Tile {
         above: 0,
         top: 0.0,
     }
+}
+
+/// Whether a wallpaper of unknown shape turned out, by its `w`×`h` thumbnail,
+/// not to be shaped for the phone or tablet asked for.
+fn wrong_shape(size: Size, item: &Item, w: u32, h: u32) -> bool {
+    let known = (item.width > 0 && item.height > 0) || item.shape > 0.0;
+    size.tall() && !known && w > 0 && !size.shape_fits(h as f32 / w as f32)
 }
 
 /// The shape a wallpaper's tile takes: photo height ÷ width. Unknown → 16:9.
@@ -617,11 +633,7 @@ impl App {
             text,
             sorting: Sorting::from_index(ui.get_sorting_index()),
             categories: [ui.get_cat_general(), ui.get_cat_anime(), ui.get_cat_people()],
-            min_resolution: MIN_RESOLUTIONS
-                .get(ui.get_min_res_index() as usize)
-                .copied()
-                .flatten()
-                .map(String::from),
+            size: Size::from_index(ui.get_min_res_index()),
             page: 1,
             cursor: None,
             nsfw: self.state.borrow().config.show_nsfw,
@@ -634,6 +646,7 @@ impl App {
             st.browse.fill(Vec::new(), &st.favorites);
             st.search_started = std::time::Instant::now();
             st.query = Some(query);
+            st.refills = 0;
             st.cursors = asks.iter().map(|&(k, videos)| Cursor::new(k, videos)).collect();
             st.browse_scroll = 0.0;
             st.view != 0
@@ -735,7 +748,7 @@ impl App {
                 st.pending.clear();
                 st.pending_generation = generation;
             }
-            let min = st.query.as_ref().and_then(|q| q.min_resolution.as_deref()).and_then(parse_resolution);
+            let size = st.query.as_ref().map(|q| q.size).unwrap_or_default();
             let seen: HashSet<&str> =
                 st.browse.items.iter().chain(st.pending.iter().flatten()).map(|i| i.id.as_str()).collect();
             let everything = st.query.as_ref().is_some_and(|q| q.everything);
@@ -753,10 +766,7 @@ impl App {
                     page.items
                         .into_iter()
                         .filter(|i| !seen.contains(i.id.as_str()))
-                        .filter(|i| match min {
-                            Some((w, h)) if i.width > 0 => i.width >= w && i.height >= h,
-                            _ => true,
-                        })
+                        .filter(|i| size.fits(i))
                         .collect()
                 }
                 Err(e) => {
@@ -941,11 +951,29 @@ impl App {
             for _ in 0..THUMBS_PER_TICK {
                 let Some(ready) = app.thumb_queue.borrow_mut().pop_front() else {
                     app.thumb_timer.stop();
+                    app.refill();
                     return;
                 };
                 app.apply_thumb(ready);
             }
         });
+    }
+
+    /// Phone or tablet wallpapers: when most tiles turned out to be another shape,
+    /// the grid is too short to scroll and would never ask for more by itself.
+    fn refill(self: &Rc<Self>) {
+        let short = {
+            let mut st = self.state.borrow_mut();
+            let tall = st.query.as_ref().is_some_and(|q| q.size.tall());
+            let short = tall && st.browse.items.len() < FEW_TILES && st.refills < MAX_REFILLS && !st.loading();
+            if short {
+                st.refills += 1;
+            }
+            short
+        };
+        if short {
+            self.load_more();
+        }
     }
 
     fn apply_thumb(&self, ready: ReadyThumb) {
@@ -964,6 +992,17 @@ impl App {
             let st = &mut *guard;
             if st.listing(ready.kind).generation != ready.generation {
                 return false;
+            }
+            // looking for phone or tablet wallpapers: a site that gave no size shows
+            // the picture's shape only now, and one of another shape goes
+            let size = st.query.as_ref().map(|q| q.size).unwrap_or_default();
+            if let (ListKind::Browse, Ok((buf, _))) = (ready.kind, &ready.result)
+                && let Some(idx) = st.browse.items.iter().position(|i| i.id == ready.id)
+                && wrong_shape(size, &st.browse.items[idx], buf.width(), buf.height())
+            {
+                st.browse.items.remove(idx);
+                st.browse.model.remove(idx);
+                return true;
             }
             // Browse mixes many sites, and they share pictures: keep one tile per
             // picture, the one with the most pixels.
@@ -1137,6 +1176,8 @@ impl App {
         ui.set_preview_loading(true);
         ui.set_preview_progress(0.0);
         ui.set_preview_info(item.info().into());
+        ui.set_device_status("".into());
+        ui.set_device_saved(false);
         ui.set_preview_credit(item.credit.as_str().into());
         ui.set_preview_id(item.id.as_str().into());
         ui.set_preview_favorite(favorite);
@@ -1462,6 +1503,7 @@ impl App {
                         st.crop_size = size.map(|(w, h)| ((w as f32 * dots).round() as u32, (h as f32 * dots).round() as u32));
                         st.crop_shape = shape;
                     }
+                    ui.set_crop_save(false);
                     ui.set_crop_shape(shape);
                     ui.set_crop_screen(screen);
                     ui.set_crop_at(0.5);
@@ -1497,6 +1539,9 @@ impl App {
     fn crop_apply(self: &Rc<Self>, whole: bool, at: f32, turn: i32, upscale: bool, ai: bool, four: bool) {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_crop_open(false);
+            if ui.get_crop_save() {
+                return self.device_save(at, turn, upscale, ai, four);
+            }
         }
         let (item, screen, shape, size) = {
             let st = self.state.borrow();
@@ -1517,7 +1562,7 @@ impl App {
             .then(|| upscale::find(&self.data_dir()))
             .flatten()
             .map(|engine| plasma::Ai { engine, by: if four { 4 } else { 2 }, screen: size });
-        self.apply_item(item, plasma::Shown { framing, turn, upscale: size.filter(|_| upscale), ai });
+        self.apply_item(item, plasma::Shown { framing, turn, upscale: size.filter(|_| upscale), ai, exact: None });
     }
 
     /// At startup: ask GitHub whether a newer FreePaper is out, and say so if it is.
@@ -2052,6 +2097,12 @@ fn main() -> Result<()> {
     ui.set_sorting_labels(ModelRc::new(VecModel::from(
         Sorting::LABELS.iter().map(|s| SharedString::from(*s)).collect::<Vec<_>>(),
     )));
+    ui.set_device_targets(ModelRc::new(VecModel::from(
+        device::TARGETS.iter().map(|t| SharedString::from(t.label)).collect::<Vec<_>>(),
+    )));
+    ui.set_size_labels(ModelRc::new(VecModel::from(
+        SIZES.iter().map(|(label, _)| SharedString::from(*label)).collect::<Vec<_>>(),
+    )));
     let browse = Listing::new();
     ui.set_tiles(ModelRc::from(browse.model.clone()));
     let settings_model = Rc::new(VecModel::<SourceRow>::default());
@@ -2131,9 +2182,11 @@ fn main() -> Result<()> {
             prints_generation: 0,
             duplicates: 0,
             applying: false,
+            refills: 0,
             crop_screen: 0.0,
             crop_shape: 1.0,
             crop_size: None,
+            copy_folder: None,
             downloading: false,
             config_before: config.clone(),
             config,
@@ -2200,6 +2253,9 @@ fn main() -> Result<()> {
     on!(on_apply_preview, |a| a.apply_preview());
     on!(on_crop_apply, |a, whole, at, turn, upscale, ai, four| a.crop_apply(whole, at, turn, upscale, ai, four));
     on!(on_crop_ask, |a| a.ask_framing(true));
+    on!(on_device_ask, |a| a.device_ask());
+    on!(on_device_chosen, |a, i| a.device_chosen(i));
+    on!(on_device_open_folder, |a| a.device_open_folder());
     on!(on_update_check_toggled, |a, on| a.update_check_toggled(on));
     on!(on_open_update_page, |a| {
         if let Err(e) = open_url(update::RELEASES_PAGE) {
@@ -2242,6 +2298,10 @@ fn main() -> Result<()> {
     // Dev aid: FREEPAPER_KIND=1|2 starts Browse on videos & GIFs / everything.
     if let Some(kind) = std::env::var("FREEPAPER_KIND").ok().and_then(|k| k.parse::<i32>().ok()) {
         ui.set_media_index(kind.clamp(0, 2));
+    }
+    // Dev aid: FREEPAPER_SIZE=<n> starts on that entry of the resolution list (4 = Phone, 7 = Tablet).
+    if let Some(n) = std::env::var("FREEPAPER_SIZE").ok().and_then(|n| n.parse::<i32>().ok()) {
+        ui.set_min_res_index(n.clamp(0, SIZES.len() as i32 - 1));
     }
     app.search();
     if first_launch {
@@ -2340,6 +2400,13 @@ mod layout_tests {
         assert_eq!(tile_ratio(&unknown), tile_ratio(&wide));
         assert_eq!(tile_ratio(&hinted), 1.5);
         assert_eq!(tile_ratio(&strip), 2.0);
+
+        // a thumbnail settles the shape only when nothing else did
+        let phone = Size::from_index(4);
+        assert!(wrong_shape(phone, &unknown, 480, 270));
+        assert!(!wrong_shape(phone, &unknown, 270, 480));
+        assert!(!wrong_shape(phone, &tall, 480, 270));
+        assert!(!wrong_shape(Size::default(), &unknown, 270, 480));
 
         // tall, wide, wide, wide in two columns: the three wide ones stack beside the tall one
         let r = [tile_ratio(&tall), tile_ratio(&wide), tile_ratio(&wide), tile_ratio(&wide)];

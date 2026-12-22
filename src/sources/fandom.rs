@@ -11,7 +11,7 @@ use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
 
-use super::{Page, Query, Sorting};
+use super::{Device, Page, Query, Size, Sorting};
 use crate::model::Item;
 
 /// Kept small on purpose: these sites answer every series name with hundreds of
@@ -19,6 +19,18 @@ use crate::model::Item;
 const PER_PAGE: usize = 16;
 /// Smaller than this isn't a desktop wallpaper.
 const MIN_WIDTH: u32 = 1280;
+/// The same for a phone or tablet held upright.
+const MIN_TALL: (u32, u32) = (1080, 1400);
+
+/// How many to ask for. The sites can't filter by shape, and only a few of
+/// their tall pictures are as narrow as a phone, so more are asked for then.
+fn per_page(size: Size) -> usize {
+    match size.device {
+        Device::Desktop => PER_PAGE,
+        Device::Tablet => 40,
+        Device::Phone => 100,
+    }
+}
 
 /// "One Piece" → "one_piece"
 pub fn tag(text: &str) -> String {
@@ -38,13 +50,17 @@ fn tag_line(tags: &str) -> String {
     tags.split_whitespace().take(5).map(|t| t.replace('_', " ")).collect::<Vec<_>>().join(", ")
 }
 
-fn wallpaper_shaped(width: u32, height: u32) -> bool {
-    width >= MIN_WIDTH && width >= height
+fn wallpaper_shaped(size: Size, width: u32, height: u32) -> bool {
+    if size.tall() {
+        width >= MIN_TALL.0 && size.shape_fits(height as f32 / width as f32)
+    } else {
+        width >= MIN_WIDTH && width >= height
+    }
 }
 
 // ---- Safebooru ----
 
-pub fn safebooru_parse(body: &Value, nsfw: bool) -> Vec<Item> {
+pub fn safebooru_parse(body: &Value, nsfw: bool, size: Size) -> Vec<Item> {
     body.as_array()
         .map(|a| a.as_slice())
         .unwrap_or_default()
@@ -53,7 +69,7 @@ pub fn safebooru_parse(body: &Value, nsfw: bool) -> Vec<Item> {
             let (id, width, height) = (num(p, "id"), num(p, "width") as u32, num(p, "height") as u32);
             let (file, rating) = (text(p, "file_url"), text(p, "rating"));
             let safe = matches!(rating.as_str(), "general" | "safe" | "");
-            if id == 0 || !file.starts_with("https://") || !wallpaper_shaped(width, height) || !(safe || nsfw) {
+            if id == 0 || !file.starts_with("https://") || !wallpaper_shaped(size, width, height) || !(safe || nsfw) {
                 return None;
             }
             let sample = Some(text(p, "sample_url")).filter(|s| p["sample"].as_bool() == Some(true) && s.starts_with("https://"));
@@ -78,14 +94,19 @@ pub async fn safebooru(http: &reqwest::Client, q: &Query) -> Result<Page> {
     if q.text.trim().is_empty() {
         return Ok(Page::empty()); // fan art only when a series or character is searched for
     }
-    let mut tags = vec![tag(&q.text), format!("width:>={MIN_WIDTH}")];
+    let mut tags = vec![tag(&q.text)];
+    if q.size.tall() {
+        tags.extend([format!("width:>={}", MIN_TALL.0), format!("height:>={}", MIN_TALL.1)]);
+    } else {
+        tags.push(format!("width:>={MIN_WIDTH}"));
+    }
     match q.sorting {
         Sorting::Latest => {}
         Sorting::Random => tags.push("sort:random".into()),
         _ => tags.push("sort:score".into()),
     }
     let tags = tags.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
-    let (limit, pid) = (PER_PAGE.to_string(), q.page.saturating_sub(1).to_string());
+    let (limit, pid) = (per_page(q.size).to_string(), q.page.saturating_sub(1).to_string());
     let url = reqwest::Url::parse_with_params(
         "https://safebooru.org/index.php",
         &[("page", "dapi"), ("s", "post"), ("q", "index"), ("json", "1"), ("limit", &limit), ("pid", &pid), ("tags", &tags)],
@@ -94,12 +115,12 @@ pub async fn safebooru(http: &reqwest::Client, q: &Query) -> Result<Page> {
     // no results come back as an empty reply, not as "[]"
     let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let got = body.as_array().map(|a| a.len()).unwrap_or(0);
-    Ok(Page { items: safebooru_parse(&body, q.nsfw), has_more: got == PER_PAGE, total: None, cursor: None })
+    Ok(Page { items: safebooru_parse(&body, q.nsfw, q.size), has_more: got == per_page(q.size), total: None, cursor: None })
 }
 
 // ---- Konachan and yande.re (the same software, "Moebooru") ----
 
-pub fn moebooru_parse(body: &Value, site: &str, base: &str, nsfw: bool) -> Vec<Item> {
+pub fn moebooru_parse(body: &Value, site: &str, base: &str, nsfw: bool, size: Size) -> Vec<Item> {
     body.as_array()
         .map(|a| a.as_slice())
         .unwrap_or_default()
@@ -109,10 +130,10 @@ pub fn moebooru_parse(body: &Value, site: &str, base: &str, nsfw: bool) -> Vec<I
             // the full-size JPEG; the original is often a 15 MB PNG
             let full = Some(text(p, "jpeg_url")).filter(|u| !u.is_empty()).unwrap_or_else(|| text(p, "file_url"));
             let safe = text(p, "rating") == "s";
-            if id == 0 || !full.starts_with("https://") || !wallpaper_shaped(width, height) || !(safe || nsfw) {
+            if id == 0 || !full.starts_with("https://") || !wallpaper_shaped(size, width, height) || !(safe || nsfw) {
                 return None;
             }
-            let size = Some(num(p, "jpeg_file_size")).filter(|n| *n > 0).unwrap_or_else(|| num(p, "file_size"));
+            let bytes = Some(num(p, "jpeg_file_size")).filter(|n| *n > 0).unwrap_or_else(|| num(p, "file_size"));
             Some(Item {
                 id: format!("{site}-{id}"),
                 source: site.into(),
@@ -122,7 +143,7 @@ pub fn moebooru_parse(body: &Value, site: &str, base: &str, nsfw: bool) -> Vec<I
                 preview_url: text(p, "sample_url"),
                 width,
                 height,
-                file_size: size,
+                file_size: bytes,
                 category: tag_line(&text(p, "tags")),
                 credit: format!("Fan art posted by {} — the artist is named on the page", text(p, "author")),
                 ..Item::default()
@@ -139,18 +160,21 @@ async fn moebooru(http: &reqwest::Client, site: &'static str, base: &str, q: &Qu
     if !q.nsfw {
         tags.push("rating:safe".into());
     }
+    if q.size.tall() {
+        tags.extend([format!("width:{}..", MIN_TALL.0), format!("height:{}..", MIN_TALL.1)]);
+    }
     match q.sorting {
         Sorting::Latest => {}
         Sorting::Random => tags.push("order:random".into()),
         _ => tags.push("order:score".into()),
     }
     let tags = tags.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
-    let (limit, page) = (PER_PAGE.to_string(), q.page.max(1).to_string());
+    let (limit, page) = (per_page(q.size).to_string(), q.page.max(1).to_string());
     let url = reqwest::Url::parse_with_params(&format!("{base}/post.json"), &[("limit", limit.as_str()), ("page", &page), ("tags", &tags)])?;
     let Some((body, _)) = super::sites::get(http, site, url.as_str()).await? else { return Ok(Page::empty()) };
     let body: Value = serde_json::from_str(&body)?;
     let got = body.as_array().map(|a| a.len()).unwrap_or(0);
-    Ok(Page { items: moebooru_parse(&body, site, base, q.nsfw), has_more: got == PER_PAGE, total: None, cursor: None })
+    Ok(Page { items: moebooru_parse(&body, site, base, q.nsfw, q.size), has_more: got == per_page(q.size), total: None, cursor: None })
 }
 
 pub async fn konachan(http: &reqwest::Client, q: &Query) -> Result<Page> {
@@ -164,6 +188,13 @@ pub async fn yandere(http: &reqwest::Client, q: &Query) -> Result<Page> {
 // ---- DeviantArt (public RSS search feed) ----
 
 const DA_PER_PAGE: u32 = 16;
+
+/// The feed sends 60 at a time; only the first few are taken (the next page
+/// starts after them), but all of them when looking for tall ones, which are rarer.
+fn da_per_page(size: Size) -> u32 {
+    if size.tall() { 60 } else { DA_PER_PAGE }
+}
+
 static DA_CONTENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<media:content url="([^"]+)" height="(\d+)" width="(\d+)" medium="image""#).expect("regex")
 });
@@ -175,10 +206,9 @@ fn unescape(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#039;", "'").replace("&amp;", "&")
 }
 
-pub fn deviantart_parse(xml: &str, nsfw: bool) -> Page {
+pub fn deviantart_parse(xml: &str, nsfw: bool, size: Size) -> Page {
     let mut items = Vec::new();
-    // the feed sends 60 at a time; only the first few are taken (the next page starts after them)
-    for entry in xml.split("<item>").skip(1).take(DA_PER_PAGE as usize) {
+    for entry in xml.split("<item>").skip(1).take(da_per_page(size) as usize) {
         let (mut title, mut link, mut rating, mut artist) = (String::new(), String::new(), String::new(), String::new());
         for c in DA_FIELD.captures_iter(entry) {
             let slot = match &c[1] {
@@ -194,7 +224,13 @@ pub fn deviantart_parse(xml: &str, nsfw: bool) -> Page {
         let Some(content) = DA_CONTENT.captures(entry) else { continue };
         let (height, width): (u32, u32) = (content[2].parse().unwrap_or(0), content[3].parse().unwrap_or(0));
         let id: String = link.rsplit('-').next().unwrap_or_default().chars().filter(|c| c.is_ascii_digit()).collect();
-        if id.is_empty() || width < 1000 || width < height || (rating == "adult" && !nsfw) {
+        // the feed's pictures are about 1200 px on their long side
+        let shaped = if size.tall() {
+            width >= 600 && size.shape_fits(height as f32 / width as f32)
+        } else {
+            width >= 1000 && width >= height
+        };
+        if id.is_empty() || !shaped || (rating == "adult" && !nsfw) {
             continue;
         }
         let full = unescape(&content[1]);
@@ -226,13 +262,13 @@ pub async fn deviantart(http: &reqwest::Client, q: &Query) -> Result<Page> {
         Sorting::Latest => format!("sort:time {}", words.trim()),
         _ => format!("boost:popular {}", words.trim()),
     };
-    let offset = (q.page.saturating_sub(1) * DA_PER_PAGE).to_string();
+    let offset = (q.page.saturating_sub(1) * da_per_page(q.size)).to_string();
     let url = reqwest::Url::parse_with_params(
         "https://backend.deviantart.com/rss.xml",
         &[("type", "deviation"), ("q", search.as_str()), ("offset", &offset)],
     )?;
     Ok(match super::sites::get(http, "deviantart", url.as_str()).await? {
-        Some((xml, _)) => deviantart_parse(&xml, q.nsfw),
+        Some((xml, _)) => deviantart_parse(&xml, q.nsfw, q.size),
         None => Page::empty(),
     })
 }
@@ -314,22 +350,22 @@ mod tests {
             {"id": 2, "width": 3840, "height": 2160, "rating": "e", "jpeg_url": "https://k/jpeg/b.jpg"},
             {"id": 3, "width": 1000, "height": 2000, "rating": "s", "jpeg_url": "https://k/jpeg/c.jpg"},
         ]);
-        let items = moebooru_parse(&body, "konachan", "https://konachan.net", false);
+        let items = moebooru_parse(&body, "konachan", "https://konachan.net", false, Size::default());
         assert_eq!(items.len(), 1);
         let it = &items[0];
         assert_eq!((it.id.as_str(), it.full_url.as_str(), it.file_size), ("konachan-1", "https://k/jpeg/a.jpg", 99));
         assert_eq!(it.page_url, "https://konachan.net/post/show/1");
-        assert_eq!(moebooru_parse(&body, "konachan", "https://konachan.net", true).len(), 2);
+        assert_eq!(moebooru_parse(&body, "konachan", "https://konachan.net", true, Size::default()).len(), 2);
 
         let body = serde_json::json!([
             {"id": 7, "width": 2000, "height": 1000, "rating": "general", "sample": true, "tags": "a",
              "file_url": "https://s/images/1/x.jpg", "sample_url": "https://s/samples/1/x.jpg", "preview_url": "https://s/t/x.jpg"},
             {"id": 8, "width": 2000, "height": 1000, "rating": "questionable", "sample": false, "file_url": "https://s/images/1/y.png"},
         ]);
-        let items = safebooru_parse(&body, false);
+        let items = safebooru_parse(&body, false, Size::default());
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].preview_url, "https://s/samples/1/x.jpg");
-        assert!(safebooru_parse(&serde_json::Value::Null, false).is_empty());
+        assert!(safebooru_parse(&serde_json::Value::Null, false, Size::default()).is_empty());
     }
 
     #[test]
@@ -344,13 +380,13 @@ mod tests {
           <media:content url="https://i/a.jpg" height="668" width="1197" medium="image"/></item>
         <item><title>Tall</title><link>https://www.deviantart.com/b/art/Y-3</link><media:rating>nonadult</media:rating>
           <media:content url="https://i/t.jpg" height="1668" width="1197" medium="image"/></item></channel>"#;
-        let page = deviantart_parse(xml, false);
+        let page = deviantart_parse(xml, false, Size::default());
         assert!(page.has_more);
         assert_eq!(page.items.len(), 1);
         let it = &page.items[0];
         assert_eq!((it.id.as_str(), it.category.as_str(), it.credit.as_str()), ("deviantart-1413907019", "Wall & Paper", "by Ann on DeviantArt"));
         assert_eq!((it.full_url.as_str(), it.thumb_url.as_str()), ("https://i/full.jpg?token=a&b", "https://i/300.jpg"));
-        assert_eq!(deviantart_parse(xml, true).items.len(), 2);
+        assert_eq!(deviantart_parse(xml, true, Size::default()).items.len(), 2);
     }
 
     #[test]

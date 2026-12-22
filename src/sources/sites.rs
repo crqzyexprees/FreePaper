@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use regex::Regex;
 
-use super::{Page, Query};
+use super::{Device, Page, Query, Size};
 use crate::model::Item;
 
 const CRAWL_DELAY: Duration = Duration::from_secs(1);
@@ -72,7 +72,7 @@ fn title_case(slug: &str) -> String {
 // ---- WallHere ----
 
 static WALLHERE_ITEM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:data-w=(\d+) data-h=(\d+)>\s*)?<a href="(/en/wallpaper/(\d+))"\s+class="current-item-photo">\s*<img[^>]*?alt="([^"]*)"[^>]*?data-src="(https://c\.wallhere\.com/[^"!]+)!s2""#)
+    Regex::new(r#"(?:data-w=(\d+) data-h=(\d+)[^>]*>\s*(?:<div[^>]*>\s*)?)?<a href="(/en/wallpaper/(\d+))"\s+class="current-item-photo">\s*<img[^>]*?alt="([^"]*)"[^>]*?data-src="(https://c\.wallhere\.com/[^"!]+)!s2""#)
         .expect("regex")
 });
 
@@ -106,6 +106,9 @@ pub async fn wallhere(http: &reqwest::Client, q: &Query) -> Result<Page> {
     let mut params = vec![("page", page.as_str()), ("NSFW", if q.nsfw { "on" } else { "off" })];
     if !q.text.trim().is_empty() {
         params.push(("q", q.text.trim()));
+    }
+    if q.size.tall() {
+        params.push(("direction", "vertical"));
     }
     let url = reqwest::Url::parse_with_params("https://wallhere.com/en/wallpapers", &params)?;
     Ok(match get(http, "wallhere", url.as_str()).await? {
@@ -147,12 +150,27 @@ pub async fn safari(http: &reqwest::Client, q: &Query) -> Result<Page> {
         return Ok(Page::empty()); // a tag page is one long page
     }
     let slug = slug(&q.text);
+    if q.size.device == Device::Phone && !slug.is_empty() {
+        // the site has pages of phone wallpapers for many subjects
+        let page = safari_page(http, &format!("{slug}-phone"), true).await?;
+        if !page.items.is_empty() {
+            return Ok(page);
+        }
+    }
+    safari_page(http, &slug, q.size.tall()).await
+}
+
+async fn safari_page(http: &reqwest::Client, slug: &str, tall: bool) -> Result<Page> {
     // the site forwards a tag address to its closest page
     let url = if slug.is_empty() { "https://wallpapersafari.com/".to_string() } else { format!("https://wallpapersafari.com/{slug}-wallpaper/") };
-    Ok(match get(http, "wallpapersafari", &url).await? {
-        Some((html, _)) => safari_parse(&html, &title_case(&slug)),
-        None => Page::empty(),
-    })
+    let Some((html, _)) = get(http, "wallpapersafari", &url).await? else { return Ok(Page::empty()) };
+    let mut page = safari_parse(&html, &title_case(slug));
+    if tall {
+        // upright is all the page says; the thumbnail tells a phone's shape from a tablet's
+        page.items.retain(|i| i.shape > 1.0);
+        page.items.iter_mut().for_each(|i| i.shape = 0.0);
+    }
+    Ok(page)
 }
 
 // ---- Wallpaper Cave ----
@@ -162,10 +180,9 @@ static CAVE_ITEM: LazyLock<Regex> = LazyLock::new(|| {
         .expect("regex")
 });
 
-pub fn cave_parse(html: &str, album: &str) -> Page {
+pub fn cave_parse(html: &str, album: &str, size: Size) -> Page {
     let items = CAVE_ITEM
         .captures_iter(html)
-        .take(CAVE_MAX)
         .map(|c| {
             let file = format!("https://wallpapercave.com{}", &c[2]);
             Item {
@@ -181,6 +198,8 @@ pub fn cave_parse(html: &str, album: &str) -> Page {
                 ..Item::default()
             }
         })
+        .filter(|i| size.fits(i))
+        .take(CAVE_MAX)
         .collect();
     Page { items, has_more: false, total: None, cursor: None }
 }
@@ -192,7 +211,7 @@ pub async fn cave(http: &reqwest::Client, q: &Query) -> Result<Page> {
     }
     let url = format!("https://wallpapercave.com/{slug}-wallpapers");
     Ok(match get(http, "wallpapercave", &url).await? {
-        Some((html, landed)) => cave_parse(&html, landed.as_str()),
+        Some((html, landed)) => cave_parse(&html, landed.as_str(), q.size),
         None => Page::empty(),
     })
 }
@@ -225,6 +244,11 @@ mod tests {
         assert!((it.shape - 340.0 / 510.0).abs() < 0.001);
         assert_eq!(crate::model::url_ext(&it.full_url), "jpg");
         assert!(page.has_more && !wallhere_parse(html, 2).has_more);
+
+        // how the site writes it since 2026-12
+        let newer = html.replace("data-h=340>\n", "data-h=340 style=\"grid-row-end: span 3\">\n<div class=\"item-container\">\n");
+        assert_ne!(newer, html);
+        assert!((wallhere_parse(&newer, 1).items[0].shape - 340.0 / 510.0).abs() < 0.001);
     }
 
     #[test]
@@ -241,7 +265,7 @@ mod tests {
 
         let html = r#"<div class="wallpaper" id="wp422315">
             <a href="/w/wp422315"><img src="/wp/tNh9fpm.jpg" width="2880" height="1800" alt="Forest Wallpaper" class="wimg" /></a>"#;
-        let page = cave_parse(html, "https://wallpapercave.com/forest-wallpapers");
+        let page = cave_parse(html, "https://wallpapercave.com/forest-wallpapers", Size::default());
         let it = &page.items[0];
         assert_eq!((it.id.as_str(), it.width, it.height), ("wallpapercave-422315", 2880, 1800));
         assert_eq!(it.full_url, "https://wallpapercave.com/wp/tNh9fpm.jpg");

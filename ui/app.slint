@@ -761,6 +761,7 @@ export component AppWindow inherits Window {
     in-out property <int> source-index: 0;
     in-out property <int> sorting-index: 2;
     in property <[string]> sorting-labels;
+    in property <[string]> size-labels;
     in-out property <int> min-res-index: 0;
     in-out property <bool> cat-general: true;
     in-out property <bool> cat-anime: true;
@@ -885,6 +886,21 @@ export component AppWindow inherits Window {
     callback ai-remove();
     callback ai-open-page();
     callback crop-ask(); // the “Crop / rotate…” button
+    // the same pop-up, saving a copy for a phone or tablet instead
+    in property <bool> crop-save;
+    in property <[string]> device-targets;
+    in-out property <int> device-index;
+    in property <int> device-width; // the chosen device's screen
+    in property <int> device-height;
+    in property <bool> device-tablet;
+    in property <int> crop-width; // the wallpaper's pixels, 0 = not known
+    in property <int> crop-height;
+    in property <bool> device-saving;
+    in property <string> device-status; // shown in the Preview
+    in property <bool> device-saved;
+    callback device-ask(); // the “Save for phone or tablet…” button
+    callback device-chosen(int);
+    callback device-open-folder();
     callback download-preview();
     callback open-in-browser();
     callback close-preview();
@@ -1115,7 +1131,7 @@ export component AppWindow inherits Window {
             Text {
                 text: root.source-labels[root.source-index] + "  ·  " + root.sorting-labels[root.sorting-index]
                     + (root.media-index == 1 ? "  ·  Animated" : root.media-index == 2 ? "  ·  Everything" : "")
-                    + (root.min-res-index > 0 ? "  ·  minimum resolution set" : "");
+                    + (root.min-res-index > 0 ? "  ·  " + root.size-labels[root.min-res-index] : "");
                 color: Theme.text-soft;
                 font-size: 13px;
                 vertical-alignment: center;
@@ -1144,7 +1160,8 @@ export component AppWindow inherits Window {
                 selected => { root.search(); }
             }
             ComboBox {
-                model: ["Any resolution", "≥ 1920×1080", "≥ 2560×1440", "≥ 3840×2160"];
+                min-width: 200px;
+                model: root.size-labels;
                 current-index <=> root.min-res-index;
                 selected => { root.search(); }
             }
@@ -1603,6 +1620,27 @@ export component AppWindow inherits Window {
                     color: #EEE8DD;
                     horizontal-alignment: center;
                     overflow: elide;
+                }
+
+                if root.view < 5: HorizontalLayout {
+                    spacing: 10px;
+                    alignment: center;
+                    PaperButton {
+                        text: root.device-saving ? "Saving a copy…" : "Save for phone or tablet…";
+                        enabled: !root.device-saving;
+                        clicked => { root.device-ask(); }
+                    }
+                    if root.device-status != "": Text {
+                        text: root.device-status;
+                        color: #EEE8DD;
+                        max-width: root.width * 0.5;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.device-saved: PaperButton {
+                        text: "Open the folder";
+                        clicked => { root.device-open-folder(); }
+                    }
                 }
 
                 HorizontalLayout {
@@ -2381,7 +2419,12 @@ export component AppWindow inherits Window {
         card-width: 560px;
         dismissed => { root.crop-open = false; }
 
-        SectionTitle { text: "How should it sit on your screen?"; }
+        SectionTitle { text: root.crop-save ? "Save a copy for your phone or tablet" : "How should it sit on your screen?"; }
+        if root.crop-save: ComboBox {
+            model: root.device-targets;
+            current-index <=> root.device-index;
+            selected => { root.device-chosen(self.current-index); }
+        }
         HorizontalLayout {
             spacing: 8px;
             alignment: start;
@@ -2397,13 +2440,18 @@ export component AppWindow inherits Window {
             }
         }
         Note {
-            text: root.crop-whole ? "The whole wallpaper is shown, with the rest of the screen filled in around it." : crop-pic.same ? "Turned like this it fills your screen as it is." : "Drag the frame to choose the part that fills your screen.";
+            text: root.crop-save ? (crop-pic.same ? "It already has that shape: all of it is kept." : "Drag the frame to choose the part to keep.") : root.crop-whole ? "The whole wallpaper is shown, with the rest of the screen filled in around it." : crop-pic.same ? "Turned like this it fills your screen as it is." : "Drag the frame to choose the part that fills your screen.";
         }
         crop-area := Rectangle {
             height: 340px;
             // the wallpaper's shape once it is turned
             property <bool> sideways: mod(root.crop-turn, 2) == 1;
             property <float> shape: self.sideways ? 1 / max(root.crop-shape, 0.01) : root.crop-shape;
+            // the pixels inside the frame
+            property <float> turned-w: self.sideways ? root.crop-height : root.crop-width;
+            property <float> turned-h: self.sideways ? root.crop-width : root.crop-height;
+            property <float> kept-w: self.shape > root.crop-screen ? self.turned-w : self.turned-h / max(root.crop-screen, 0.01);
+            property <float> kept-h: self.kept-w * root.crop-screen;
             property <length> pw: self.shape > self.height / self.width ? self.height / self.shape : self.width;
 
             crop-pic := Rectangle {
@@ -2486,14 +2534,17 @@ export component AppWindow inherits Window {
                 clicked => { root.crop-turn = mod(root.crop-turn + 1, 4); }
             }
             Rectangle { horizontal-stretch: 1; }
-            PaperCheck {
+            if !root.crop-save: PaperCheck {
                 text: "Show the whole wallpaper instead";
                 checked <=> root.crop-whole;
             }
         }
         if root.crop-tab == 0: PaperCheck {
-            text: "Enlarge it to my screen's size (smoother edges; a video takes longer)";
+            text: root.crop-save ? "Enlarge it to the full size if the part is smaller" : "Enlarge it to my screen's size (smoother edges; a video takes longer)";
             checked <=> root.crop-upscale;
+        }
+        if root.crop-save && root.crop-tab == 0 && !root.crop-upscale && crop-area.kept-w > 0 && crop-area.kept-w < root.device-width * 0.97: Note {
+            text: "This part has " + round(crop-area.kept-w) + "×" + round(crop-area.kept-h) + " pixels, fewer than the screen's " + root.device-width + "×" + root.device-height + ", so it may look soft. A bigger wallpaper is sharper than enlarging.";
         }
         if root.crop-tab == 1 && !root.ai-installed: Note {
             text: "AI upscaling redraws a small wallpaper at 2× or 4× its size, using your graphics chip. It needs waifu2x, a free program made by others. FreePaper can install it for you: a 35 MB download from its maker's page on GitHub, checked before use and kept in FreePaper's own folder. It only ever runs when you switch it on here.";
@@ -2542,7 +2593,7 @@ export component AppWindow inherits Window {
                 clicked => { root.crop-open = false; }
             }
             PaperButton {
-                text: "Set as wallpaper";
+                text: root.crop-save ? (root.device-tablet ? "Save for tablet" : "Save for phone") : "Set as wallpaper";
                 accent: true;
                 clicked => { root.crop-apply(root.crop-whole, root.crop-at, root.crop-turn, root.crop-upscale, root.ai-on, root.ai-four); }
             }

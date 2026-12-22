@@ -44,7 +44,7 @@ pub async fn search(http: &reqwest::Client, key: &str, q: &Query) -> Result<Page
             &format!("{API}/search"),
             &[
                 ("query", text),
-                ("orientation", "landscape"),
+                ("orientation", if q.size.tall() { "portrait" } else { "landscape" }),
                 ("size", "large"),
                 ("page", &page),
                 ("per_page", PER_PAGE),

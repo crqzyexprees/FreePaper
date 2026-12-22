@@ -5,7 +5,7 @@
 use anyhow::Result;
 use serde::Deserialize;
 
-use super::{Page, Query, Sorting};
+use super::{Device, Page, Query, Sorting};
 use crate::model::Item;
 
 const API: &str = "https://wallhaven.cc/api/v1/search";
@@ -76,7 +76,12 @@ pub fn build_url(q: &Query, key: Option<&str>) -> Result<reqwest::Url> {
     } else {
         "111".into()
     };
-    let (sorting, top_range) = sorting_params(q.sorting);
+    let sorting = match q.sorting {
+        // a month has next to no upright pictures of one subject: all-time favorites then
+        Sorting::TopMonth if q.size.tall() && !q.text.trim().is_empty() => Sorting::Favorites,
+        s => s,
+    };
+    let (sorting, top_range) = sorting_params(sorting);
 
     let mut params: Vec<(&str, String)> = vec![
         ("q", q.text.trim().to_string()),
@@ -89,8 +94,13 @@ pub fn build_url(q: &Query, key: Option<&str>) -> Result<reqwest::Url> {
     if let Some(r) = top_range {
         params.push(("topRange", r.into()));
     }
-    if let Some(min) = &q.min_resolution {
-        params.push(("atleast", min.clone()));
+    if let Some(min) = q.size.min_text() {
+        params.push(("atleast", min));
+    }
+    match q.size.device {
+        Device::Desktop => {}
+        Device::Phone => params.push(("ratios", "9x16,9x18,9x19,9x20,9x21".into())),
+        Device::Tablet => params.push(("ratios", "3x4,10x16,2x3".into())),
     }
     if let Some(seed) = &q.cursor {
         params.push(("seed", seed.clone()));
@@ -138,7 +148,7 @@ mod tests {
             text: " neon city ".into(),
             sorting: Sorting::TopMonth,
             categories: [true, false, true],
-            min_resolution: Some("2560x1440".into()),
+            size: super::super::Size { min: Some((2560, 1440)), ..Default::default() },
             page: 3,
             cursor: None,
             nsfw: false,
@@ -153,6 +163,13 @@ mod tests {
         assert!(url.contains("atleast=2560x1440"));
         assert!(url.contains("page=3"));
         assert!(url.contains("purity=100"));
+        assert!(!url.contains("ratios="));
+        let phone = Query { size: super::super::Size { device: Device::Phone, min: Some((1080, 1920)) }, ..Query::default() };
+        let url = build_url(&phone, None).unwrap().to_string();
+        assert!(url.contains("sorting=toplist")); // no words: this month has enough
+        assert!(url.contains("ratios=9x16") && url.contains("atleast=1080x1920"), "{url}");
+        let words = Query { text: "mountain".into(), ..phone };
+        assert!(build_url(&words, None).unwrap().to_string().contains("sorting=favorites"));
     }
 
     #[test]

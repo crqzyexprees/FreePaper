@@ -31,6 +31,20 @@ pub fn random_index(n: usize) -> usize {
 /// Make sure the full-res file is on disk; returns its path.
 pub async fn download_full(http: &reqwest::Client, paths: &Paths, item: &Item) -> Result<PathBuf> {
     // Files added from the person's own disk are used where they are.
+    if item.local_path().is_some() {
+        return full_file(http, paths, item).await;
+    }
+    let found = full_file(http, paths, item).await?;
+    let dest = paths.wallpapers.join(found.file_name().context("a file without a name")?);
+    if found != dest {
+        tokio::fs::copy(&found, &dest).await?;
+    }
+    Ok(dest)
+}
+
+/// The full-res file wherever it is: the person's own, the downloaded one, or
+/// one fetched into the cache, which doesn't make it a Download.
+async fn full_file(http: &reqwest::Client, paths: &Paths, item: &Item) -> Result<PathBuf> {
     if let Some(local) = item.local_path() {
         if !tokio::fs::try_exists(local).await.unwrap_or(false) {
             bail!("{} is no longer there", local.display());
@@ -38,15 +52,35 @@ pub async fn download_full(http: &reqwest::Client, paths: &Paths, item: &Item) -
         return Ok(local.to_path_buf());
     }
     let item = &sources::custom::with_full(http, item).await;
-    let ext = url_ext(&item.full_url);
-    let dest = paths.wallpapers.join(format!("{}.{ext}", item.id));
+    let name = format!("{}.{}", item.id, url_ext(&item.full_url));
+    let dest = paths.wallpapers.join(&name);
     if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
         return Ok(dest);
     }
-    let cached = paths.previews.join(format!("{}.{ext}", item.id));
+    let cached = paths.previews.join(&name);
     net::download(http, &item.full_url, &cached, |_| {}).await?;
-    tokio::fs::copy(&cached, &dest).await?;
-    Ok(dest)
+    Ok(cached)
+}
+
+/// Save a copy cut to a phone's or tablet's screen into `folder` (inside the
+/// wallpapers folder). The desktop and Downloads stay as they are.
+pub async fn save_copy(
+    http: &reqwest::Client,
+    paths: &Paths,
+    item: &Item,
+    unsplash_key: Option<String>,
+    shown: plasma::Shown,
+    folder: &str,
+    name: &str,
+) -> Result<PathBuf> {
+    let full = full_file(http, paths, item).await?;
+    let made = plasma::save_shaped(&full, &shown, &paths.wallpapers.join(folder), name).await?;
+    if let (Some(url), Some(key)) = (&item.download_ping, unsplash_key)
+        && item.source == "unsplash"
+    {
+        let _ = sources::unsplash::ping_download(http, &key, url).await;
+    }
+    Ok(made)
 }
 
 /// Download (if needed) and set as wallpaper. Also does the Unsplash download ping.

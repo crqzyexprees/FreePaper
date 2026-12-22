@@ -3,7 +3,7 @@
 use anyhow::Result;
 use serde::Deserialize;
 
-use super::{Page, Query};
+use super::{Device, Page, Query};
 use crate::model::Item;
 
 const BASE: &str = "https://www.bing.com";
@@ -24,6 +24,13 @@ struct Img {
 }
 
 pub async fn search(http: &reqwest::Client, q: &Query) -> Result<Page> {
+    if q.size.device == Device::Tablet {
+        return Ok(Page::empty()); // the photo comes wide or phone-shaped only
+    }
+    let phone = q.size.device == Device::Phone;
+    let (full, thumb, preview) =
+        if phone { ("1080x1920", "480x800", "720x1280") } else { ("UHD", "400x240", "1920x1080") };
+    let (width, height) = if phone { (1080, 1920) } else { (3840, 2160) };
     // The archive serves 8 images per request; idx is how many days back to start.
     let idx = if q.page <= 1 { "0" } else { "7" };
     let url = reqwest::Url::parse_with_params(
@@ -35,14 +42,15 @@ pub async fn search(http: &reqwest::Client, q: &Query) -> Result<Page> {
         .images
         .into_iter()
         .map(|i| Item {
-            id: format!("bing-{}", i.hsh),
+            // the phone photo is a file of its own, not the wide one again
+            id: format!("bing-{}{}", i.hsh, if phone { "-phone" } else { "" }),
             source: "bing".into(),
             page_url: i.copyrightlink,
-            full_url: format!("{BASE}{}_UHD.jpg", i.urlbase),
-            thumb_url: format!("{BASE}{}_400x240.jpg", i.urlbase),
-            preview_url: format!("{BASE}{}_1920x1080.jpg", i.urlbase),
-            width: 3840,
-            height: 2160,
+            full_url: format!("{BASE}{}_{full}.jpg", i.urlbase),
+            thumb_url: format!("{BASE}{}_{thumb}.jpg", i.urlbase),
+            preview_url: format!("{BASE}{}_{preview}.jpg", i.urlbase),
+            width,
+            height,
             category: i.title,
             credit: i.copyright,
             ..Item::default()

@@ -85,7 +85,7 @@ pub async fn pexels(http: &reqwest::Client, key: &str, q: &Query) -> Result<Page
     } else {
         reqwest::Url::parse_with_params(
             "https://api.pexels.com/videos/search",
-            &[("query", text), ("orientation", "landscape"), ("page", &page), ("per_page", "30")],
+            &[("query", text), ("orientation", if q.size.tall() { "portrait" } else { "landscape" }), ("page", &page), ("per_page", "30")],
         )?
     };
     let resp = http.get(url).header("Authorization", key).send().await?;
